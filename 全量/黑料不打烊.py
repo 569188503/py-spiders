@@ -5,8 +5,12 @@ import re
 import base64
 import html as html_lib
 from urllib.parse import urljoin, urlparse, quote, unquote
+import time
 import requests
 from base.spider import Spider
+
+# 2026-12-23 修 AI短剧黑屏卡死: 列表封面原内嵌 base64(一页30张约5MB JSON、沙箱12.5s)
+# 手机渲染直接卡死。改 localProxy 懒加载封面; _get 加13s总时限; 空结果出诊断卡。
 
 class Spider(Spider):
     def getName(self):
@@ -50,7 +54,7 @@ class Spider(Spider):
         self._pic_cache = {}
         self._discover_t = 0
 
-    def _discover_hosts(self):
+    def _discover_hosts(self, deadline=None):
         import time as _t
         now = _t.time()
         if now - self._discover_t < 30:
@@ -58,8 +62,10 @@ class Spider(Spider):
         self._discover_t = now
         lines = list(self.fixed)
         for p in self._pubs:
+            if deadline and time.time() > deadline - 3:
+                break
             try:
-                r = self.session.get(p, headers=self.headers, timeout=5, verify=False, allow_redirects=True)
+                r = self.session.get(p, headers=self.headers, timeout=max(2, min(4, (deadline or time.time()+4) - time.time())), verify=False, allow_redirects=True)
                 body = r.text
                 if "words" in body and "Vx.map" in body:
                     words = []
@@ -89,31 +95,48 @@ class Spider(Spider):
             self.session.headers.update(self.headers)
 
     def _get(self, url, retry=2):
+        # 总时限13s封顶, 防重试叠乘(原最坏 2*10+发现20+4*10=80s)手机黑屏转圈
+        deadline = time.time() + 13
         pu = urlparse(url)
         path = pu.path + ("?" + pu.query if pu.query else "")
-        for _ in range(2):
+        hosts = [self.host] + [h for h in self._hosts if h != self.host]
+        tried = 0
+        for host in hosts[:4]:
+            if tried >= 4 or time.time() > deadline - 2:
+                break
+            tried += 1
             try:
-                u = self.host.rstrip("/") + path
-                r = self.session.get(u, headers=self.headers, timeout=10, verify=False)
+                u = host.rstrip("/") + path
+                r = self.session.get(u, headers=self.headers,
+                                     timeout=max(2, min(6, deadline - time.time())), verify=False)
                 r.encoding = r.apparent_encoding or "utf-8"
                 if r.status_code == 200 and r.text and len(r.text) > 500:
+                    if host != self.host:
+                        self.host = host
+                        self.headers["Origin"] = host
+                        self.headers["Referer"] = host + "/"
+                        self.session.headers.update(self.headers)
                     return r.text
             except Exception:
                 pass
-        if not self._hosts_ok:
-            self._discover_hosts()
-        for _ in range(min(len(self._hosts), 4)):
-            try:
-                u = self.host.rstrip("/") + path
-                r = self.session.get(u, headers=self.headers, timeout=10, verify=False)
-                r.encoding = r.apparent_encoding or "utf-8"
-                if r.status_code == 200 and r.text and len(r.text) > 500:
-                    return r.text
-            except Exception:
-                pass
-            self._switch()
-        self._hosts_ok = False
-        self._hosts = []
+        if not self._hosts_ok and time.time() < deadline - 4:
+            self._discover_hosts(deadline)
+            for host in self._hosts[:3]:
+                if host in hosts or time.time() > deadline - 2:
+                    continue
+                try:
+                    u = host.rstrip("/") + path
+                    r = self.session.get(u, headers=self.headers,
+                                         timeout=max(2, min(5, deadline - time.time())), verify=False)
+                    r.encoding = r.apparent_encoding or "utf-8"
+                    if r.status_code == 200 and r.text and len(r.text) > 500:
+                        self.host = host
+                        self.headers["Origin"] = host
+                        self.headers["Referer"] = host + "/"
+                        self.session.headers.update(self.headers)
+                        return r.text
+                except Exception:
+                    pass
         return ""
 
     def _fix(self, url):
@@ -184,6 +207,21 @@ class Spider(Spider):
                 if a.group(1).isdigit(): nums.append(int(a.group(1)))
         return max(nums + [pg])
 
+    def _proxy_pic(self, url):
+        # 封面走 localProxy 懒加载解密, 不再内嵌 base64 撑爆列表
+        if not url:
+            return ""
+        try:
+            base = self.getProxyUrl()
+        except Exception:
+            base = ""
+        if base:
+            return base + "&type=hlimg&url=" + quote(url, safe="") + "&f=cover.jpg"
+        return url
+
+    def _diag(self, msg="黑料不打烊连不上（域名轮换或网络被拦），稍后重试或挂VPN"):
+        return [{"vod_id": "diag://hl", "vod_name": msg, "vod_pic": "", "vod_remarks": "诊断"}]
+
     def _list(self, html):
         out = []
         seen = set()
@@ -203,30 +241,30 @@ class Spider(Spider):
             if im:
                 pic = im.group(1)
             out.append({"vod_id": vid, "vod_name": name, "vod_pic": self._fix(pic)})
-        if out:
-            from concurrent.futures import ThreadPoolExecutor
-            urls = [(it["vod_id"], it["vod_pic"]) for it in out]
-            with ThreadPoolExecutor(max_workers=8) as ex:
-                results = list(ex.map(lambda x: (x[0], self._pic(x[1])), urls))
-            bmap = dict(results)
-            for it in out:
-                b = bmap.get(it["vod_id"], "")
-                if b:
-                    it["vod_pic"] = b
-        return out
+        for it in out:
+            it["vod_pic"] = self._proxy_pic(it["vod_pic"])
+        return out[:60]
 
     def homeContent(self, filter):
-        return {"class": self.categories, "list": self._list(self._get(self.host + "/")), "filters": {}}
+        items = self._list(self._get(self.host + "/"))
+        return {"class": self.categories, "list": items or self._diag(), "filters": {}}
 
     def homeVideoContent(self):
-        return {"list": self._list(self._get(self.host + "/"))}
+        items = self._list(self._get(self.host + "/"))
+        return {"list": items or self._diag()}
 
     def categoryContent(self, tid, pg, filter, extend):
         pg = int(pg) if str(pg).isdigit() else 1
+        pg = max(1, min(pg, 9999))
         url = f"{self.host}/category/{tid}/" + (f"{pg}/" if pg > 1 else "")
         html = self._get(url)
         items = self._list(html)
-        return {"page": pg, "pagecount": self._pagecount(html, pg), "limit": len(items) or 20, "total": 0, "list": items}
+        if not items:
+            if pg > 1:
+                return {"page": pg, "pagecount": pg, "limit": 20, "total": 0, "list": []}
+            return {"page": 1, "pagecount": 1, "limit": 20, "total": 0, "list": self._diag()}
+        pc = self._pagecount(html, pg)
+        return {"page": pg, "pagecount": max(pc, pg), "limit": len(items), "total": 0, "list": items}
 
     def _eps(self, html):
         eps = []
@@ -283,9 +321,13 @@ class Spider(Spider):
                 else:
                     play_url = ""
                     pf = "图文内容"
-                out.append({"vod_id": str(vid), "vod_name": name, "vod_pic": self._pic(self._fix(pic)), "vod_content": desc, "vod_remarks": remark, "vod_play_from": pf, "vod_play_url": play_url})
+                out.append({"vod_id": str(vid), "vod_name": name, "vod_pic": self._proxy_pic(self._fix(pic)), "vod_content": desc, "vod_remarks": remark, "vod_play_from": pf, "vod_play_url": play_url})
             except Exception:
                 continue
+        if not out:
+            out = [{"vod_id": str(ids[0]) if isinstance(ids, list) and ids else "diag://hl",
+                    "vod_name": "详情连不上，稍后重试", "vod_pic": "", "vod_content": "",
+                    "vod_remarks": "诊断", "vod_play_from": "默认线路", "vod_play_url": ""}]
         return {"list": out}
 
     def _subs(self, html):
@@ -306,9 +348,12 @@ class Spider(Spider):
 
     def searchContent(self, key, quick, pg="1"):
         pg = int(pg) if str(pg).isdigit() else 1
+        pg = max(1, min(pg, 9999))
         html = self._get(f"{self.host}/search/{quote(str(key))}/" + (f"{pg}/" if pg > 1 else ""))
         items = self._list(html)
-        return {"page": pg, "pagecount": self._pagecount(html, pg), "limit": len(items) or 20, "total": 0, "list": items}
+        if not items and pg == 1:
+            return {"page": 1, "pagecount": 1, "limit": 20, "total": 0, "list": self._diag("没搜到或连不上，换词重试")}
+        return {"page": pg, "pagecount": max(self._pagecount(html, pg), pg), "limit": len(items) or 20, "total": 0, "list": items}
 
     def _hd(self):
         return {"User-Agent": self.headers["User-Agent"], "Origin": self.host, "Referer": self.host + "/"}
@@ -325,7 +370,7 @@ class Spider(Spider):
                 return {"parse": 1, "playUrl": "", "url": "", "header": self._hd()}
         if re.search(r"\.(?:m3u8|mp4)(?:$|[?#])", urlparse(url).path, re.I):
             try:
-                r = self.session.get(url, headers={**self.headers, "Range": "bytes=0-4095"}, timeout=8, verify=False, stream=True)
+                r = self.session.get(url, headers={**self.headers, "Range": "bytes=0-4095"}, timeout=5, verify=False, stream=True)
                 data = next(r.iter_content(4096), b"")
                 final = r.url
                 if r.ok and re.search(r"\.m3u8(?:$|[?#])", urlparse(final).path, re.I) and b"#EXTM3U" in data:
@@ -336,13 +381,16 @@ class Spider(Spider):
                 pass
         return {"parse": 0, "playUrl": "", "url": url, "header": self._hd()}
 
+    def proxy(self, param):
+        return self.localProxy(param)
+
     def localProxy(self, param):
         if isinstance(param, str):
             try:
                 param = json.loads(param)
             except Exception:
                 param = {}
-        url = param.get("url", "") if isinstance(param, dict) else ""
+        url = unquote(param.get("url", "")) if isinstance(param, dict) else ""
         typ = param.get("type", "") if isinstance(param, dict) else ""
         if not url and isinstance(param, str):
             m = re.search(r"url=([^&]+)", param)
@@ -361,7 +409,7 @@ class Spider(Spider):
             return None
         try:
             if re.search(r"\.(?:jpe?g|png|gif|webp|bmp|avif)", urlparse(url).path, re.I) or typ == "hlimg":
-                r = self.session.get(url, headers={"User-Agent": self.headers["User-Agent"], "Referer": self.host + "/"}, timeout=15, verify=False)
+                r = self.session.get(url, headers={"User-Agent": self.headers["User-Agent"], "Referer": self.host + "/"}, timeout=8, verify=False)
                 if r.status_code != 200 or not r.content:
                     return None
                 from Crypto.Cipher import AES
@@ -387,12 +435,12 @@ class Spider(Spider):
                     return None
                 return [200, ct, data]
             if re.search(r"\.(?:m3u8)(?:$|[?#])", urlparse(url).path, re.I) or typ == "hls":
-                r = self.session.get(url, headers=self.headers, timeout=20, verify=False)
+                r = self.session.get(url, headers=self.headers, timeout=10, verify=False)
                 if r.status_code != 200:
                     return None
                 return [200, "application/vnd.apple.mpegurl", r.content]
             if re.search(r"\.(?:ts|m4s|mp4|key|crypt\.key)(?:$|[?#])", urlparse(url).path, re.I) or typ in ("ts", "key"):
-                r = self.session.get(url, headers=self.headers, timeout=20, verify=False)
+                r = self.session.get(url, headers=self.headers, timeout=10, verify=False)
                 if r.status_code != 200:
                     return None
                 return [200, "application/octet-stream", r.content]
