@@ -425,6 +425,44 @@ class Spider(_Base):
             lst = self._diag_card("列表失败/解析空")
         return {"list": lst, "page": pg, "pagecount": pc, "limit": 20, "total": pc * 20}
 
+    def _subs(self, html, path):
+        # 合集帖子帖链接:正文区优先,结构变体时全页兜底;图片链接文字为空也认
+        if not html:
+            return []
+        zones = []
+        mm = re.search(r'<div class="post-content" itemprop="articleBody">(.*?)'
+                       r'<div class="post-content ssp-article-bottom', html, re.S)
+        if mm:
+            zones.append(mm.group(1))
+        mm2 = re.search(r'itemprop="articleBody"[^>]*>(.*?)</article>', html, re.S)
+        if mm2:
+            zones.append(mm2.group(1))
+        zones.append(html)
+        for zone in zones:
+            subs, seen = [], set()
+            for m in re.finditer(
+                    r'<a([^>]*)href="(?:https?://[^/]+)?(/archives/\d+/)"([^>]*)>(.*?)</a>',
+                    zone, re.S):
+                link, text = m.group(2), self._strip(m.group(4))
+                title_attr = re.search(r'title="([^"]*)"', m.group(1) + m.group(3))
+                label = text or (self._strip(title_attr.group(1)) if title_attr else "")
+                if link == path or label.startswith("每日top"):
+                    if subs:
+                        break
+                    continue
+                if link in seen or any(b in label for b in self.BAD):
+                    continue
+                # 全页兜底时只认带文字/标题的链接,防相关推荐图片串入
+                if zone is html and not label:
+                    continue
+                seen.add(link)
+                subs.append(link)
+                if len(subs) >= 20:
+                    break
+            if subs:
+                return subs
+        return []
+
     def detailContent(self, ids):
         vod_id = ids if isinstance(ids, str) else (ids[0] if ids else "")
         if not vod_id or vod_id == "diag":
@@ -451,22 +489,7 @@ class Spider(_Base):
         if vids:
             play = "#".join("第%d集$%s" % (i + 1, u) for i, u in enumerate(vids))
         else:
-            # 合集帖(如每日top5)正文没直链视频,只有子帖链接;选集点子帖现取播放
-            mm = re.search(r'<div class="post-content" itemprop="articleBody">(.*?)'
-                           r'<div class="post-content ssp-article-bottom', html, re.S)
-            subs, seen = [], set()
-            for link, text in re.findall(
-                    r'<a[^>]+href="(?:https?://[^/]+)?(/archives/\d+/)"[^>]*>(.*?)</a>',
-                    mm.group(1) if mm else "", re.S):
-                t = self._strip(text)
-                if link == path or t.startswith("每日top"):
-                    break
-                if link in seen or not t or any(b in t for b in self.BAD):
-                    continue
-                seen.add(link)
-                subs.append(link)
-                if len(subs) >= 20:
-                    break
+            subs = self._subs(html, path)
             play = "#".join("第%d集$%s" % (i + 1, u) for i, u in enumerate(subs)) or "暂无视频$diag"
         return {"list": [{"vod_id": vod_id, "vod_name": title,
                           "vod_pic": self._pic(pm.group(1)) if pm else "",
@@ -566,18 +589,8 @@ class Spider(_Base):
             vids = self._videos(html)
             if vids or not html:
                 break
-            mm = re.search(r'<div class="post-content" itemprop="articleBody">(.*?)'
-                           r'<div class="post-content ssp-article-bottom', html, re.S)
-            nxt = ""
-            for link, text in re.findall(
-                    r'<a[^>]+href="(?:https?://[^/]+)?(/archives/\d+/)"[^>]*>(.*?)</a>',
-                    mm.group(1) if mm else "", re.S):
-                t = self._strip(text)
-                if link == path or t.startswith("每日top"):
-                    break
-                if t and not any(b in t for b in self.BAD):
-                    nxt = link
-                    break
+            subs = self._subs(html, path)
+            nxt = subs[0] if subs else ""
             if not nxt:
                 break
             path = nxt
