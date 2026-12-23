@@ -592,7 +592,20 @@ def _vod_item(src_id, sid, title, pic="", remark="", content=""):
 def _vod_detail(src, sid, title, pic="", remark="", content="",
                 year="", area="", actor="", chapters=(), lines=None):
     """chapters: [(epkey, eptitle)]；lines: [(线路名, chapters)] 多线路时优先。"""
+    def _norm(chs):
+        # 集名归一：空/与剧名相同/重复/纯数字/含分隔符 -> 第N集（黄果AI集名全是剧名）
+        titles = [_s(t) for _k, t in chs]
+        out = []
+        for i, (k, t) in enumerate(chs):
+            t = _s(t)
+            if (not t or t == _s(title) or titles.count(t) > 1
+                    or t.isdigit() or "$" in t or "#" in t or len(t) > 30):
+                t = "第%d集" % (i + 1)
+            out.append((k, t))
+        return out
+    chapters = _norm(list(chapters))
     if lines:
+        lines = [(n, _norm(list(c))) for n, c in lines]
         play_from, play_groups = [], []
         for line_name, chs in lines:
             if not chs:
