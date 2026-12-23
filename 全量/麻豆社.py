@@ -117,7 +117,7 @@ class Spider(BaseSpider):
         if headers:
             h.update(headers)
         try:
-            return self.session.get(url, headers=h, timeout=15, verify=False).text
+            return self.session.get(url, headers=h, timeout=8, verify=False).text
         except Exception:
             return ""
 

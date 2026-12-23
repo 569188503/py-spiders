@@ -35,6 +35,8 @@ class Spider:
     def destroy(self):
         pass
 
+    def proxy(self,param):
+        return self.localProxy(param)
     def localProxy(self, param):
         return None
 
