@@ -592,7 +592,7 @@ class Spider(BaseSpider):
             vids = play.get("videos", []) if isinstance(play, dict) else []
             if vids:
                 play_from = "黄果专线"
-                play_url = "#".join(["第%d个视频$%s" % (i + 1, "postplay_%s_%d" % (pid, i)) for i in range(len(vids))])
+                play_url = "#".join(["第%d集$%s" % (i + 1, "postplay_%s_%d" % (pid, i)) for i in range(len(vids))])
             else:
                 play_from = "黄果专线"
                 play_url = "正片$postplay_%s_0" % pid
@@ -618,15 +618,17 @@ class Spider(BaseSpider):
             episodes = data.get("episodes", []) or []
             if episodes:
                 # 多集：每集一个选集项，playerContent 再取址
-                def _ep_name(ep):
-                    t = (ep.get("title") or "").strip()
-                    # 站上集标题常是整段简介，只留短标题
-                    if t and len(t) <= 20 and "$" not in t and "#" not in t:
-                        return t
-                    return "第%s集" % ep.get("ep_num")
+                # 集名一律第N集：站上集标题是「剧名+N/epN/整段简介」等，
+                # 短标题也不能留（2026-12-23 用户要求，实测 2833 等全是剧名+N）
+                def _ep_name(ep, idx):
+                    try:
+                        n = int(ep.get("ep_num"))
+                    except Exception:
+                        n = 0
+                    return "第%d集" % (n if n > 0 else idx + 1)
                 play_url = "#".join([
-                    "%s$videoplay_%s_%s" % (_ep_name(ep), vid, ep.get("ep_num"))
-                    for ep in episodes
+                    "%s$videoplay_%s_%s" % (_ep_name(ep, i), vid, ep.get("ep_num"))
+                    for i, ep in enumerate(episodes)
                 ])
             else:
                 play_url = "正片$videoplay_%s_1" % vid
