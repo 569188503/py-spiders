@@ -12,6 +12,12 @@ except:
     class Spider: pass
 
 class Spider(Spider):
+    def __init__(self):
+        # 巡查20261223: 壳未调init就调home/homeVideo时不崩(init零网络,壳再调init(extend)覆盖)
+        try:
+            self.init("")
+        except Exception:
+            pass
     def getName(self): return "溏心次元"
     def init(self,extend=""):
         self.host="https://lhej.txcy-emo.buzz"
@@ -50,6 +56,12 @@ class Spider(Spider):
     def homeContent(self,filter):
         h=self._get(self.host+"/banshu/")
         return {"class":self.classes,"list":self._parse_list(h),"filters":{}}
+    def homeVideoContent(self):
+        try:
+            r=self.categoryContent("1","1",False,{})
+            return {"list":(r.get("list") or [])[:24]}
+        except Exception:
+            return {"list":[{"vod_id":"diag","vod_name":"溏心次元 诊断","vod_pic":"","vod_remarks":"首页推荐失败,进麻豆原创分类看"}]}
     def categoryContent(self,tid,pg,filter,extend):
         pg=str(pg or "1"); u=f"{self.host}/vodtype/{tid}.html" if pg=="1" else f"{self.host}/vodtype/{tid}-{pg}/"
         li=self._parse_list(self._get(u))

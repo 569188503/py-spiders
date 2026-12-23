@@ -17,6 +17,12 @@ sys.path.append('..')
 from base.spider import Spider as BaseSpider
 
 class Spider(BaseSpider):
+    def __init__(self):
+        # 巡查20261223: 壳未调init就调home/homeVideo时不崩(init零网络,壳再调init(extend)覆盖)
+        try:
+            self.init("")
+        except Exception:
+            pass
     HOSTS = ["https://igtcqqindd4.icu/jbapi/", "https://smmm.bahfn.cn/jbapi/"]
 
     def init(self, extend=""):
@@ -681,7 +687,7 @@ class Spider(BaseSpider):
                     "parse": 0, 
                     "url": f"novel://{json.dumps({'title': 'Read', 'content': content}, ensure_ascii=False)}",
                     "vod_player": "novel",
-                    "header": ""
+                    "header": {}
                 }
 
             elif id.startswith('video_short_play$'):
@@ -694,7 +700,7 @@ class Spider(BaseSpider):
         except Exception as e:
             pass
             
-        return {"parse": 0, "url": "toast://Parse Failed", "header": ""}
+        return {"parse": 0, "url": "toast://Parse Failed", "header": {}}
 
     def localProxy(self, param):
         action = param.get('action')

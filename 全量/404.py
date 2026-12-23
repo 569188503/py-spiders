@@ -23,6 +23,12 @@ sys.path.append('..')
 
 class Spider(Spider):
 
+    def __init__(self):
+        # 巡查20261223: 壳未调init就调home/homeVideo时不崩(init零网络,壳再调init(extend)覆盖)
+        try:
+            self.init("")
+        except Exception:
+            pass
     def getName(self):
         return "404XAVv17"
 
@@ -460,7 +466,7 @@ class Spider(Spider):
 
     # ---------- TVBox 接口 ----------
     def homeVideoContent(self):
-        return {"list": []}
+        return {"list": self._diag_card("首页推荐空,进分类看")}
 
     def homeContent(self, filter):
         deadline = time.time() + 11

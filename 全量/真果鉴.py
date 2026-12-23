@@ -4221,9 +4221,10 @@ class Spider(BaseSpider):
     def homeVideoContent(self):
         try:
             items, _ = _deadline(lambda: _SOURCES[0].home(1), 10)
-            return {"list": items[:24]}
+            lst = items[:24]
         except Exception:
-            return {"list": []}
+            lst = []
+        return {"list": lst or [{"vod_id": "diag", "vod_name": "真果鉴 诊断", "vod_pic": "", "vod_remarks": "首页推荐空,进分类看各源诊断"}]}
 
     # ---------- 分类 ----------
     def categoryContent(self, tid, pg="1", filter=False, extend=None):

@@ -13,6 +13,12 @@ from base.spider import Spider
 # 手机渲染直接卡死。改 localProxy 懒加载封面; _get 加13s总时限; 空结果出诊断卡。
 
 class Spider(Spider):
+    def __init__(self):
+        # 巡查20261223: 壳未调init就调home/homeVideo时不崩(init零网络,壳再调init(extend)覆盖)
+        try:
+            self.init("")
+        except Exception:
+            pass
     def getName(self):
         return "黑料不打烊"
 

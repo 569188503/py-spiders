@@ -175,9 +175,10 @@ class Spider:
 
     def homeVideoContent(self):
         try:
-            return {'list': self._load_list()[:20]}
-        except:
-            return {'list': []}
+            lst = self._load_list()[:20]
+        except Exception:
+            lst = []
+        return {'list': lst or [{'vod_id': 'diag', 'vod_name': 'Pandalive 诊断', 'vod_pic': '', 'vod_remarks': '直播列表空,多半要挂VPN或站方拦当前网络'}]}
 
     def categoryContent(self, tid, pg, filter, extend):
         try:

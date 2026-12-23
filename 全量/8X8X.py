@@ -50,6 +50,12 @@ def _discover_body(session):
 
 
 class Spider(_Base):
+    def __init__(self):
+        # 巡查20261223: 壳未调init就调home/homeVideo时不崩(init零网络,壳再调init(extend)覆盖)
+        try:
+            self.init("")
+        except Exception:
+            pass
     def init(self,extend=""):
         self._s=cr.Session()
         self._s.headers.update({"User-Agent":U,"Accept-Language":"zh-CN,zh;q=0.9"})

@@ -642,6 +642,9 @@ class Spider(BaseSpider):
         lst=[self._entry('cf::verify','🔑 先点我过盾','CF验证一次后缓存Cookie, 再进分类',style={'type':'list'})]
         return {'class': classes, 'filters': filters, 'list': lst}
 
+    def homeVideoContent(self):
+        return {'list': [self._entry('cf::verify', '🔑 先点我过盾', 'CF验证一次后缓存Cookie, 再进分类', style={'type': 'list'})]}
+
     def categoryContent(self, tid, pg, filter, extend):
         page = max(1, int(pg or 1))
         tid = str(tid).strip()

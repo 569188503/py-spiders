@@ -53,6 +53,12 @@ except Exception:
 
 class Spider(BaseSpider):
 
+    def __init__(self):
+        # 巡查20261223: 壳未调init就调home/homeVideo时不崩(init零网络,壳再调init(extend)覆盖)
+        try:
+            self.init("")
+        except Exception:
+            pass
     def getName(self):
         return "黄果短剧"
 
@@ -481,6 +487,14 @@ class Spider(BaseSpider):
                 "vod_content": desc,
             })
         return out
+
+    def homeVideoContent(self):
+        try:
+            r = self.categoryContent("recommend", "1", False, {})
+            lst = (r.get("list") or [])[:24] if isinstance(r, dict) else []
+            return {"list": lst or [{"vod_id": "diag", "vod_name": "黄果短剧 诊断", "vod_pic": "", "vod_remarks": "首页推荐空,进精选推荐分类看诊断"}]}
+        except Exception:
+            return {"list": [{"vod_id": "diag", "vod_name": "黄果短剧 诊断", "vod_pic": "", "vod_remarks": "首页推荐失败,进精选推荐分类看诊断"}]}
 
     def categoryContent(self, cid, pg, filter, extend):
         page = int(pg) if pg else 1

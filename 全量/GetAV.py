@@ -53,6 +53,12 @@ BUDGET = 13.0
 
 
 class Spider(BaseSpider):
+    def __init__(self):
+        # 巡查20261223: 壳未调init就调home/homeVideo时不崩(init零网络,壳再调init(extend)覆盖)
+        try:
+            self.init("")
+        except Exception:
+            pass
     def getName(self):
         return "GetAV"
 
@@ -326,6 +332,13 @@ class Spider(BaseSpider):
                     "page": pg, "pagecount": hit[2], "limit": 40,
                     "total": hit[3]}
         return None
+
+    def homeVideoContent(self):
+        try:
+            r = self.categoryContent(CLASSES[0][0], 1, False, {})
+            return {"list": (r.get("list") or [])[:24]}
+        except Exception:
+            return {"list": self._diag_card("首页推荐失败")}
 
     def categoryContent(self, tid, pg, filter=False, extend=None):
         pg = int(pg or 1)

@@ -15,6 +15,12 @@ except Exception:
     _HAS_CRYPTO = False
 
 class Spider(Spider):
+    def __init__(self):
+        # 巡查20261223: 壳未调init就调home/homeVideo时不崩(init零网络,壳再调init(extend)覆盖)
+        try:
+            self.init("")
+        except Exception:
+            pass
     def getName(self):
         return "91JAV"
     def init(self, extend=""):

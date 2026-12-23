@@ -433,6 +433,7 @@ class Spider(BaseSpider):
 
     def __init__(self):
         super(Spider, self).__init__()
+        self._install_compat()
         self.host = DEFAULT_HOST
         self._custom_host = ""
         self._discovered = ""

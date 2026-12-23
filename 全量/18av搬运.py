@@ -223,9 +223,10 @@ class Spider(Spider):
 
     def homeVideoContent(self):
         try:
-            return {"list": self._parse_list(self._get("/enter"))}
+            lst = self._parse_list(self._get("/enter"))
         except Exception:
-            return {"list": []}
+            lst = []
+        return {"list": lst or [{"vod_id": "diag", "vod_name": "18av搬运 诊断", "vod_pic": "", "vod_remarks": "首页推荐空,多半要挂VPN,进分类看诊断"}]}
 
     def categoryContent(self, tid, pg, filter, extend):
         pg = str(pg)

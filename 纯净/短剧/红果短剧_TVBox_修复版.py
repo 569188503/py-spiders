@@ -9616,6 +9616,14 @@ class Spider(_BaseSpider):
         return [{"vod_id": "hg-diag", "vod_name": "红果短剧 诊断", "vod_pic": "",
                  "vod_remarks": what}]
 
+    def homeVideoContent(self):
+        try:
+            r = self.categoryContent("rank", "1", False, {})
+            lst = (r.get("list") or [])[:24] if isinstance(r, dict) else []
+            return {"list": lst or [{"vod_id": "diag", "vod_name": "红果短剧 诊断", "vod_pic": "", "vod_remarks": "首页推荐空,进排行榜分类看"}]}
+        except Exception:
+            return {"list": [{"vod_id": "diag", "vod_name": "红果短剧 诊断", "vod_pic": "", "vod_remarks": "首页推荐失败,进排行榜分类看"}]}
+
     def categoryContent(self, tid, pg, filter, extend):
         """走官方分类页 /category/{route}/{item}?page=N，标题取官方 series_name。"""
         try:

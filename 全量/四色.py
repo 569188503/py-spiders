@@ -440,7 +440,7 @@ class Spider(_B):
         content = '\u3000\u3000' + '\n\n\u3000\u3000'.join(lines) if lines else text.strip()
         if not content.strip():
             return None
-        return {'parse': 0, 'url': 'novel://' + json.dumps({'title': title, 'content': content}, ensure_ascii=False), 'header': ''}
+        return {'parse': 0, 'url': 'novel://' + json.dumps({'title': title, 'content': content}, ensure_ascii=False), 'header': {}}
 
     # ---------- 列表解析（通用） ----------
     def _parse_video_items(self, h):

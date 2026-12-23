@@ -19,6 +19,12 @@ from base.spider import Spider as BaseSpider
 class Spider(BaseSpider):
 
     # 预设备用域名池
+    def __init__(self):
+        # 巡查20261223: 壳未调init就调home/homeVideo时不崩(init零网络,壳再调init(extend)覆盖)
+        try:
+            self.init("")
+        except Exception:
+            pass
     DOMAINS = [
         "https://tju.bnmdquasi.cc",
         "https://xmu.ezgdtehh.com",

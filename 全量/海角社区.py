@@ -321,20 +321,22 @@ class Spider(Spider):
 
     def homeVideoContent(self):
         """首页推荐内容"""
+        diag = [{'vod_id': 'diag', 'vod_name': '海角社区 诊断', 'vod_pic': '', 'vod_remarks': '首页推荐空,进分类看诊断'}]
         if not self.host:
-            return {'list': []}
+            return {'list': diag}
         try:
             response = self._request(self.host + '/')
-            return {'list': self._parse_cards(response.text)}
+            return {'list': self._parse_cards(response.text) or diag}
         except Exception as error:
             self.log('首页加载失败: %s' % error)
-            return {'list': []}
+            return {'list': diag}
 
     def categoryContent(self, tid, pg, filter, extend):
         """分类内容 - 已修复翻页"""
         page = max(1, self._int(pg, 1))
         if not self.host:
-            return {'list': [], 'page': page, 'pagecount': page, 'limit': 20, 'total': 0}
+            diag = [{'vod_id': 'diag', 'vod_name': '海角社区 诊断', 'vod_pic': '', 'vod_remarks': '域名未定,稍后重试或挂VPN'}] if page == 1 else []
+            return {'list': diag, 'page': page, 'pagecount': page, 'limit': 20, 'total': len(diag)}
         try:
             path = str(tid or '/').strip()
             if not path.startswith('/'):
@@ -350,6 +352,8 @@ class Spider(Spider):
             page_count = self._page_count(response.text, page)
             self.log(f'分类 {tid} 第{page}页，获取{len(videos)}条，总页数{page_count}')
 
+            if not videos and page == 1:
+                videos = [{'vod_id': 'diag', 'vod_name': '海角社区 诊断', 'vod_pic': '', 'vod_remarks': '分类列表空,域名可能被拦,挂VPN或稍后重试'}]
             return {
                 'list': videos,
                 'page': page,

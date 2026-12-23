@@ -257,11 +257,16 @@ class Spider(Spider):
                 if r.status_code==200: return f"https://{d}"
             except Exception: pass
             return None
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            for f in as_completed([ex.submit(probe,d) for d in self.domains]):
-                if f.result():
-                    self._base_cache=f.result(); return self._base_cache
-        return "https://dag29jmgma1g.site"
+        # 巡查20261223: 探活失败也缓存保底域名,避免每次请求重探全部域名超时叠乘;探活总时限6秒
+        try:
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                for f in as_completed([ex.submit(probe,d) for d in self.domains[:16]], timeout=6):
+                    if f.result():
+                        self._base_cache=f.result(); return self._base_cache
+        except Exception:
+            pass
+        self._base_cache="https://dag29jmgma1g.site"
+        return self._base_cache
 
     def _request_api(self, path, method='post', data=None, _depth=0):
         """通用API请求方法，自动轮询域名"""
@@ -576,8 +581,8 @@ class Spider(Spider):
         try:
             tok = self._get_token()
             if not tok:
-                return {"list": []}
-            
+                return {"list": [{"vod_id": "diag", "vod_name": "高考模拟 诊断", "vod_pic": "", "vod_remarks": "拿不到token,域名可能全挂,稍后重试"}] if str(pg) in ("1", "") else []}
+
             page_num = int(pg) if pg else 1
             offset = (page_num - 1) * 30
             
