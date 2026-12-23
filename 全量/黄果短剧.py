@@ -16,6 +16,11 @@
     播放须带 x-cdn-auth / x-cdn-app 头（从 data.cdn 取）。
   - 搜索：/api/search?q={kw}。
   只用 urllib 标准库（不用 requests / BeautifulSoup），TVBox 自带 Python 就能跑。
+  - 2026-12-23 修移动关VPN没内容：旧版只测 huangguoai.com，发布页 pages.dev
+    移动网打不开就回退死域名、从不试 .cc 新域名。现内置当前 .cc 候选 +
+    CloudFront 直连域名并行竞速（真实首页 hg-drama-card 才算活，9秒封顶），
+    全挂才读发布页（两个 pages.dev）现场发现再竞速。封面图床换 pic.hfdqcn.cn
+    （旧 pic.qnlycc.cn 已超时），集名只出第N集（站上集标题是整段简介）。
 """
 import json
 import re
@@ -25,6 +30,20 @@ import base64
 from urllib.parse import quote, quote_plus, unquote, urljoin
 from urllib.request import Request, urlopen
 from urllib.error import URLError, HTTPError
+import http.client
+import threading
+
+_HOST_CACHE = {'url': '', 'ts': 0}
+# 当前活域名（2026-12-23 发布页实测）：.cc 轮换域名优先，CloudFront 直连次之
+_KNOWN_HOSTS = [
+    'https://thu.fsiczmhnrk.cc', 'https://thu.rrnmegwguz.cc',
+    'https://pku.fsiczmhnrk.cc', 'https://pku.rrnmegwguz.cc',
+    'https://fdu.fsiczmhnrk.cc', 'https://fdu.rrnmegwguz.cc',
+    'https://sjtu.fsiczmhnrk.cc', 'https://sjtu.rrnmegwguz.cc',
+    'https://d2f1636icqru0f.cloudfront.net',
+    'https://d2prlw64zv3q3a.cloudfront.net',
+    'https://huangguoai.com',
+]
 
 try:
     from base.spider import Spider as BaseSpider
@@ -51,78 +70,145 @@ class Spider(BaseSpider):
         self._aes_iv = b"97b60394abc2fbe1"
         self._host_cache = None
         self._host_ts = 0
-        self.site_url = self._get_working_domain()
+        self.site_url = _HOST_CACHE['url'] or _KNOWN_HOSTS[0]
+        self._host_resolved = bool(_HOST_CACHE['url'])
         self.headers["Referer"] = self.site_url + "/"
         # 播放 CDN 头（每次取址后更新，authValue 会变）
         self._cdn_auth = ""
         self._cdn_app = "150"
 
     # ================= 域名：保底优先 + 发布页自动发现 =================
-    def _get_working_domain(self):
-        # 30 分钟缓存
-        now = time.time()
-        if self._host_cache and now - self._host_ts < 1800:
-            return self._host_cache
-        fallback = "https://huangguoai.com"
-        # 1) 保底先测（5 秒超时，需求文档要求）
-        if self._test_domain(fallback, timeout=5):
-            self._host_cache = fallback
-            self._host_ts = now
-            return fallback
-        # 2) 读发布页，现场取 subdomains + urls
-        publish_urls = [
-            "https://huangguoai.pages.dev/publish.js?20240903",
-            "https://huangguoai.pages.dev/publish.js",
-        ]
-        candidates = []
-        for pub in publish_urls:
+    def _race_hosts(self, candidates, deadline):
+        """并行竞速：真实首页含 hg-drama-card 才算活，第一个活的胜出。"""
+        result = []
+        lock = threading.Lock()
+        def probe(dom):
+            remain = deadline - time.time()
+            if remain <= 0.5:
+                return
+            if self._test_domain(dom, timeout=min(6, remain)):
+                with lock:
+                    if not result:
+                        result.append(dom)
+        threads = []
+        for dom in candidates:
+            t = threading.Thread(target=probe, args=(dom,), daemon=True)
             try:
-                text = self._http_get(pub, timeout=5)
+                t.start()
+                if t.ident is not None:
+                    threads.append(t)
+            except Exception:
+                pass
+        for t in threads:
+            remain = deadline - time.time()
+            if remain <= 0:
+                break
+            t.join(timeout=remain)
+            if result:
+                break
+        return result[0] if result else ""
+
+    def _get_working_domain(self):
+        now = time.time()
+        if _HOST_CACHE['url'] and now - _HOST_CACHE['ts'] < 1800:
+            return _HOST_CACHE['url']
+        deadline = now + 9
+        # 1) 内置候选并行竞速（.cc 优先，不依赖发布页）
+        winner = self._race_hosts(_KNOWN_HOSTS, deadline)
+        if winner:
+            _HOST_CACHE['url'] = winner
+            _HOST_CACHE['ts'] = now
+            return winner
+        # 2) 全挂才读发布页现场发现（两个 pages.dev 镜像）
+        candidates = []
+        for pub in ("https://huangguoai.pages.dev/publish.js",
+                    "https://huang-guo.pages.dev/publish.js"):
+            try:
+                text = self._raw_get(pub, timeout=4)
                 if not text:
                     continue
-                subs = re.findall(r"'([a-z0-9]+)'", re.search(r"var subdomains = \[(.*?)\]", text, re.S).group(1)) if re.search(r"var subdomains = \[(.*?)\]", text, re.S) else []
-                urlm = re.search(r"var urls=\[\s*(.*?)\]", text, re.S)
-                suffixes = re.findall(r"'([^']+)'", urlm.group(1)) if urlm else []
-                # 永久地址 / 高速线路也当候选
-                forever = re.findall(r"'(https://[^']+)'", re.search(r"var foreverUrls = \[(.*?)\]", text, re.S).group(1)) if re.search(r"var foreverUrls = \[(.*?)\]", text, re.S) else []
-                highspeed = re.findall(r"'(https://[^']+)'", re.search(r"var highSpeedUrls = \[(.*?)\]", text, re.S).group(1)) if re.search(r"var highSpeedUrls = \[(.*?)\]", text, re.S) else []
-                if subs and suffixes:
-                    first = subs[0].strip()
+                m = re.search(r"var subdomains = \[(.*?)\]", text, re.S)
+                subs = re.findall(r"'([a-z0-9]+)'", m.group(1)) if m else []
+                m = re.search(r"var urls=\[\s*(.*?)\]", text, re.S)
+                suffixes = re.findall(r"'([^']+)'", m.group(1)) if m else []
+                for sub in subs[:6]:
                     for suf in suffixes:
-                        cand = "https://" + first + "." + suf.strip().rstrip("/")
-                        if cand not in candidates:
+                        cand = "https://" + sub + "." + suf.strip().rstrip("/")
+                        if cand not in candidates and cand not in _KNOWN_HOSTS:
                             candidates.append(cand)
-                for u in highspeed + forever:
-                    u = u.strip().rstrip("/")
-                    if u and u not in candidates:
-                        candidates.append(u)
+                for key in ("highSpeedUrls", "foreverUrls"):
+                    m = re.search(r"var " + key + r" = \[(.*?)\]", text, re.S)
+                    if m:
+                        for u in re.findall(r"'(https://[^']+)'", m.group(1)):
+                            u = u.strip().rstrip("/")
+                            if u and u not in candidates:
+                                candidates.append(u)
                 if candidates:
                     break
             except Exception:
                 continue
-        # 3) 逐个探活
-        for dom in candidates:
-            if self._test_domain(dom, timeout=5):
-                self._host_cache = dom
-                self._host_ts = now
-                return dom
-        # 4) 全部失败用保底
-        self._host_cache = fallback
-        self._host_ts = now
-        return fallback
+        if candidates:
+            winner = self._race_hosts(candidates[:16], time.time() + 9)
+            if winner:
+                _HOST_CACHE['url'] = winner
+                _HOST_CACHE['ts'] = time.time()
+                return winner
+        return _KNOWN_HOSTS[0]
+
+    def _ensure_host(self):
+        if not getattr(self, '_host_resolved', False):
+            self.site_url = self._get_working_domain()
+            self.headers["Referer"] = self.site_url + "/"
+            self._host_resolved = True
+        return self.site_url
 
     def _test_domain(self, domain, timeout=5):
         try:
-            html = self._http_get(domain.rstrip("/") + "/", timeout=timeout)
-            if not html:
-                return False
-            # 真站标志：标题含黄果短剧，且有影片卡
-            return ("黄果短剧" in html) and ("hg-drama-card" in html or "data-track-id" in html)
+            html = self._raw_get(domain.rstrip("/") + "/", timeout=timeout)
+            return bool(html) and ("hg-drama-card" in html or "data-track-id" in html)
         except Exception:
             return False
 
     # ================= HTTP（urllib） =================
+    def _raw_get(self, url, timeout=10, headers=None):
+        h = dict(self.headers)
+        h["Accept-Encoding"] = "gzip"
+        if headers:
+            h.update(headers)
+        req = Request(url, headers=h, method="GET")
+        try:
+            with urlopen(req, timeout=timeout) as r:
+                try:
+                    raw = r.read()
+                except http.client.IncompleteRead as e:
+                    raw = e.partial or b""
+                if r.headers.get("Content-Encoding") == "gzip" and raw:
+                    try:
+                        raw = gzip.decompress(raw)
+                    except Exception:
+                        pass
+                return raw.decode("utf-8", "ignore")
+        except HTTPError as e:
+            try:
+                raw = e.read()
+                if e.headers.get("Content-Encoding") == "gzip" and raw:
+                    raw = gzip.decompress(raw)
+                return raw.decode("utf-8", "ignore")
+            except Exception:
+                return ""
+        except Exception:
+            return ""
+
     def _http_get(self, url, timeout=10, headers=None):
+        self._ensure_host()
+        # site_url 可能已竞速换域名，旧拼接地址跟着换
+        for known in _KNOWN_HOSTS:
+            if url.startswith(known):
+                url = self.site_url + url[len(known):]
+                break
+        return self._raw_get(url, timeout=timeout, headers=headers)
+
+    def _http_get_old(self, url, timeout=10, headers=None):
         h = dict(self.headers)
         if headers:
             h.update(headers)
@@ -145,6 +231,18 @@ class Spider(BaseSpider):
             return ""
 
     def _http_post_json(self, url, data=None, timeout=10):
+        self._ensure_host()
+        for known in _KNOWN_HOSTS:
+            if url.startswith(known):
+                url = self.site_url + url[len(known):]
+                break
+        for attempt in range(2):
+            out = self._post_json_once(url, data, timeout)
+            if out:
+                return out
+        return {}
+
+    def _post_json_once(self, url, data=None, timeout=10):
         body = json.dumps(data or {}).encode("utf-8")
         h = dict(self.headers)
         h["Content-Type"] = "application/json"
@@ -217,7 +315,7 @@ class Spider(BaseSpider):
         if raw.startswith("//"):
             raw = "https:" + raw
         elif raw.startswith("/"):
-            raw = "https://pic.qnlycc.cn" + raw
+            raw = "https://pic.hfdqcn.cn" + raw
         # 去掉占位图
         if "cover-placeholder" in raw:
             return ""
@@ -226,7 +324,8 @@ class Spider(BaseSpider):
         except Exception:
             proxy_base = ""
         if proxy_base:
-            return proxy_base + "&action=pic&url=" + quote_plus(raw)
+            raw = raw.replace("pic.qnlycc.cn", "pic.hfdqcn.cn")
+            return proxy_base + "&action=pic&url=" + quote_plus(raw) + "&f=cover.jpg"
         return raw + "@Referer=" + self.site_url + "/"
 
     def _parse_drama_cards(self, html):
@@ -386,6 +485,7 @@ class Spider(BaseSpider):
     def categoryContent(self, cid, pg, filter, extend):
         page = int(pg) if pg else 1
         result = {"list": [], "page": pg, "pagecount": 9999, "limit": 90, "total": 999999}
+        self._ensure_host()
 
         # ---- 专题二级：点专题进它的影片列表（dir_topic_ 前缀） ----
         if cid.startswith("dir_topic_"):
@@ -393,7 +493,7 @@ class Spider(BaseSpider):
             url = self.site_url.rstrip("/") + "/" + path + ("/%d/" % page if page > 1 else "/")
             html = self._http_get(url)
             result["list"] = self._parse_drama_cards(html)
-            return result
+            return self._finish_category(result, page)
 
         # ---- 排行榜（热播/推荐/潜力） ----
         if cid.startswith("ranks"):
@@ -407,7 +507,7 @@ class Spider(BaseSpider):
             url = self.site_url.rstrip("/") + "/ranks/" + rank + ("/%d/" % page if page > 1 else "/")
             html = self._http_get(url)
             result["list"] = self._parse_rank_items(html)
-            return result
+            return self._finish_category(result, page)
 
         # ---- 黄果吃瓜（API，HTML 里是 JS 渲染） ----
         if cid.startswith("chigua"):
@@ -420,19 +520,19 @@ class Spider(BaseSpider):
                 j = self._api_get("/api/posts?page=%d" % page)
             data = j.get("data", {}) if isinstance(j, dict) else {}
             result["list"] = self._api_post_items(data.get("items", []))
-            return result
+            return self._finish_category(result, page)
 
         # ---- 精选推荐 / 最近上新（API） ----
         if cid == "recommend":
             j = self._api_get("/api/home/recommends?page=%d" % page)
             data = j.get("data", {}) if isinstance(j, dict) else {}
             result["list"] = self._api_video_items(data.get("items", []))
-            return result
+            return self._finish_category(result, page)
         if cid == "newest":
             j = self._api_get("/api/home/latest?page=%d" % page)
             data = j.get("data", {}) if isinstance(j, dict) else {}
             result["list"] = self._api_video_items(data.get("items", []))
-            return result
+            return self._finish_category(result, page)
 
         # ---- 黄果官方（author/{id}/video/{page}/） ----
         if cid.startswith("author_"):
@@ -440,22 +540,35 @@ class Spider(BaseSpider):
             url = self.site_url.rstrip("/") + "/author/%s/video/%d/" % (aid, page)
             html = self._http_get(url)
             result["list"] = self._parse_drama_cards(html)
-            return result
+            return self._finish_category(result, page)
 
         # ---- 专题一级 ----
         if cid == "topic":
             url = self.site_url.rstrip("/") + "/topics/"
             html = self._http_get(url)
             result["list"] = self._parse_topic_cards(html)
-            return result
+            return self._finish_category(result, page)
 
         # ---- 影片分类（AI短剧/漫剧/换脸/魔改）：HTML 列表，翻页 /{n}/ ----
         if cid in ("ai-duanju", "ai-manju", "ai-huanlian", "ai-mogai"):
             url = self.site_url.rstrip("/") + "/" + cid + ("/%d/" % page if page > 1 else "/")
             html = self._http_get(url)
             result["list"] = self._parse_drama_cards(html)
-            return result
+            return self._finish_category(result, page)
 
+        return self._finish_category(result, page)
+
+    def _finish_category(self, result, page):
+        if not result.get("list"):
+            if page > 1:
+                result["pagecount"] = page
+            else:
+                result["pagecount"] = 1
+                result["list"] = [{
+                    "vod_id": "video_0",
+                    "vod_name": "⚠️ 黄果域名连不上（移动网拦截），挂VPN或稍后重试",
+                    "vod_pic": "", "vod_remarks": "诊断", "vod_content": "",
+                }]
         return result
 
     # ================= 详情 =================
@@ -505,11 +618,15 @@ class Spider(BaseSpider):
             episodes = data.get("episodes", []) or []
             if episodes:
                 # 多集：每集一个选集项，playerContent 再取址
+                def _ep_name(ep):
+                    t = (ep.get("title") or "").strip()
+                    # 站上集标题常是整段简介，只留短标题
+                    if t and len(t) <= 20 and "$" not in t and "#" not in t:
+                        return t
+                    return "第%s集" % ep.get("ep_num")
                 play_url = "#".join([
-                    "%s$videoplay_%s_%s" % (
-                        (ep.get("title") or ("第%s集" % ep.get("ep_num"))),
-                        vid, ep.get("ep_num"),
-                    ) for ep in episodes
+                    "%s$videoplay_%s_%s" % (_ep_name(ep), vid, ep.get("ep_num"))
+                    for ep in episodes
                 ])
             else:
                 play_url = "正片$videoplay_%s_1" % vid
@@ -648,7 +765,7 @@ class Spider(BaseSpider):
         }
         try:
             req = Request(url, headers=img_headers, method="GET")
-            with urlopen(req, timeout=15) as r:
+            with urlopen(req, timeout=8) as r:
                 content = r.read()
             if not content or len(content) < 100:
                 return [404, "text/plain", "Image too small or blocked"]
@@ -662,7 +779,13 @@ class Spider(BaseSpider):
                 return [200, self._detect_image_type(fixed), fixed]
             return [200, "application/octet-stream", content]
         except Exception as e:
+            # 旧图床超时自动换新图床同路径重试
+            if "pic.qnlycc.cn" in url:
+                return self.localProxy({"url": url.replace("pic.qnlycc.cn", "pic.hfdqcn.cn")})
             return [500, "text/plain", "Proxy Error: %s" % str(e)]
+
+    def proxy(self, param):
+        return self.localProxy(param)
 
     def _detect_image_type(self, data):
         if not data or len(data) < 12:
