@@ -2516,6 +2516,8 @@ class _Huaguo(_MacCMS):
     name = "花果"
     cats = [("27", "短剧")]
     BASE = "https://www.zywest263.com"
+    # 2026-12-23 实测：PC UA 触发 X-CDN Bot detection(408 PoW页)，手机 UA 直达真站
+    UA = MOB_UA
 
     def cat_url(self, catid, pg):
         if pg == 1 and not catid:
@@ -2529,7 +2531,40 @@ class _Huaguo(_MacCMS):
                 "%s/detail/%s.html" % (self.BASE, sid)]
 
     def search_url(self, key, pg):
-        return "%s/search.html?searchword=%s" % (self.BASE, _q(key))
+        return ("%s/search.html?page=%d&searchword=%s"
+                % (self.BASE, max(1, int(pg or 1)), _q(key)))
+
+    def _episodes(self, html, page_url):
+        # 同一播放链接出现两次：封面角标「已完结/更新至N集」+ 选集「全集/第N集」，
+        # 通用版按 href 去重留了角标当集名。选集标签优先，集名一律第N集。
+        best, order = {}, []
+        for m in self._EP_HREF.finditer(html):
+            href = _abs(page_url, m.group(1).strip())
+            t = _strip_tags(m.group(2)).strip()[:40]
+            if re.search(r"(?i)(app|下载|down)", t):
+                continue
+            score = 2 if re.search(r"第\s*\d+\s*[集话期]|全集", t) else (
+                1 if t.isdigit() else 0)
+            if href not in best:
+                order.append(href)
+                best[href] = (score, t)
+            elif score > best[href][0]:
+                best[href] = (score, t)
+        eps = [(h, best[h][1]) for h in order]
+        eps.sort(key=lambda x: _ep_no(x[1]))
+        return [(h, "第%d集" % (i + 1)) for i, (h, _t) in enumerate(eps)]
+
+    def detail(self, sid):
+        v = super().detail(sid)
+        # 标题形如「短剧《剧名-动漫合集》全集免费…_花生短剧」，通用版按 - 截断
+        name = _s(v.get("vod_name"))
+        m = re.search(r"《(.+?)》", name)
+        if m:
+            name = m.group(1).strip()
+        else:
+            name = re.sub(r"^短剧《", "", name).strip()
+        v["vod_name"] = name
+        return v
 
 
 @_register
