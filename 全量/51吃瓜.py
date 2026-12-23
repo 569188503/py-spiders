@@ -203,13 +203,31 @@ class Spider(Spider):
         self.aes_key = b'f5d965df75336270'
         self.aes_iv = b'97b60394abc2fbe1'
         
-        # 从发布页获取域名（含动态域名 zz_line）
-        self.host = self._resolve_domain()
+        # init 不联网(原发布页串行+逐域名探测+分类抓取实测 41.7s):
+        # host 先用缓存/ext/保底,首次取页时并行竞速验证;分类用内置表
+        self._diag = ""
+        self._host_verified = False
+        self.host = "https://51cg1.com/"
+        try:
+            h = (self.proxies or {}).get("host") if isinstance(self.proxies, dict) else None
+            if h:
+                self.host = h if h.endswith("/") else h + "/"
+                self._host_verified = True
+        except Exception:
+            pass
+        if not self._host_verified:
+            try:
+                cf = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cg51_host_cache.json")
+                if os.path.exists(cf):
+                    with open(cf, "r", encoding="utf-8") as f:
+                        ch = (json.load(f) or {}).get("host") or ""
+                    if ch.startswith("http"):
+                        self.host = ch if ch.endswith("/") else ch + "/"
+            except Exception:
+                pass
         self.headers.update({'Origin': self.host, 'Referer': self.host + '/'})
         self.play_headers.update({'Referer': self.host, 'Origin': self.host.rstrip('/')})
-        
-        # 获取分类
-        self.classes = self._fetch_categories()
+        self.classes = self._default_classes()
         
         print(f"[51吃瓜] 使用站点: {self.host}")
 
@@ -344,44 +362,104 @@ class Spider(Spider):
             return False
 
 
-    def _fetch_page(self, path):
-        """取页面：当前 host 为空/被限流时自动换 host 重试（彻底解决有的能播有的不行）。"""
-        host = self.host
-        html = self._fetch(host + path)
-        if html and 'itemprop="author"' in html:
-            return html, host
-        for cand in ["https://51cg1.com/", "https://ah.yjsynimgr.com/", "https://basis.yjsynimgr.com/",
-                     "https://ojrchqcgfa.xwvpapgck.cc/", "https://ypdwiq.vxfwvzigk.cc/"]:
-            if cand == host:
-                continue
+    _LIVE_HOSTS = ["https://51cg1.com/", "https://ah.yjsynimgr.com/", "https://basis.yjsynimgr.com/",
+                   "https://ojrchqcgfa.xwvpapgck.cc/", "https://ypdwiq.vxfwvzigk.cc/"]
+    _PUBLISH = ["https://51cgo13.com/", "https://cgwz3.com/", "https://www.btjlthyo.cc/"]
+
+    def _diag_card(self, what="列表失败"):
+        return [{"vod_id": "diag", "vod_name": "51吃瓜 诊断", "vod_pic": "",
+                 "vod_remarks": (what + " " + getattr(self, "_diag", ""))[:90]}]
+
+    def _set_host(self, cand):
+        self.host = cand
+        self._host_verified = True
+        self.headers.update({'Origin': cand, 'Referer': cand + '/'})
+        self.play_headers.update({'Referer': cand, 'Origin': cand.rstrip('/')})
+        try:
+            cf = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cg51_host_cache.json")
+            with open(cf, "w", encoding="utf-8") as f:
+                json.dump({"host": cand, "ts": time.time()}, f)
+        except Exception:
+            pass
+
+    def _fetch_page(self, path, deadline=None):
+        """共享总时限 12s:已验证 host 直取;未验证/失败则候选域名并行竞速,
+        真实文章页(itemprop=author 或 article 卡)才算活;全挂再并行读发布页找新域名竞速。"""
+        deadline = deadline or (time.time() + 12)
+        if str(path).startswith("http"):
+            path = re.sub(r"^https?://[^/]+", "", str(path))
+        path = str(path or "").lstrip("/")
+
+        def ok(html):
+            return bool(html) and ('itemprop="author"' in html or "<article" in html)
+
+        def race(hosts):
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            hosts = list(dict.fromkeys([h for h in hosts if h]))
+            if not hosts or time.time() > deadline - 0.5:
+                return "", ""
+            ex = ThreadPoolExecutor(max_workers=min(8, len(hosts)))
             try:
-                h2 = self._fetch(cand + path)
-                if h2 and 'itemprop="author"' in h2:
-                    self.host = cand
-                    self.headers.update({'Origin': cand, 'Referer': cand + '/'})
-                    self.play_headers.update({'Referer': cand, 'Origin': cand.rstrip('/')})
-                    try:
-                        cf = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cg51_host_cache.json") if "__file__" in globals() else ""
-                        if cf:
-                            with open(cf, "w", encoding="utf-8") as f:
-                                json.dump({"host": cand, "ts": time.time()}, f)
-                    except Exception:
-                        pass
-                    return h2, cand
+                futs = {ex.submit(self._fetch, h + path, deadline): h for h in hosts}
+                for f in as_completed(futs, timeout=max(0.5, deadline - time.time())):
+                    html = f.result()
+                    if ok(html):
+                        return html, futs[f]
             except Exception:
-                continue
-        return html, host
+                pass
+            finally:
+                ex.shutdown(wait=False, cancel_futures=True)
+            return "", ""
+
+        if self._host_verified:
+            html = self._fetch(self.host + path, deadline)
+            if ok(html):
+                return html, self.host
+            self._host_verified = False
+        html, win = race([self.host] + self._LIVE_HOSTS)
+        if win:
+            self._set_host(win)
+            return html, win
+        # 发布页只作域名来源:并行读,抠出的域名再竞速(时限内)
+        if time.time() < deadline - 2:
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            found = []
+            ex = ThreadPoolExecutor(max_workers=3)
+            try:
+                futs = [ex.submit(self._fetch, p, min(deadline, time.time() + 4)) for p in self._PUBLISH]
+                for f in as_completed(futs, timeout=max(0.5, deadline - time.time())):
+                    page = f.result() or ""
+                    zz = self._extract_zz_line(page)
+                    if zz:
+                        found.append("https://" + zz + "/")
+                    for d in re.findall(r'<a[^>]+href="https?://([^"/]+)"', page):
+                        if not any(x in d for x in ['github', 'twitter', 'telegram', 'gmail', 'cloudflare', 'googletag']):
+                            found.append("https://" + d + "/")
+            except Exception:
+                pass
+            finally:
+                ex.shutdown(wait=False, cancel_futures=True)
+            html, win = race(found[:8])
+            if win:
+                self._set_host(win)
+                return html, win
+        self._diag = "全部域名不可用/超时 host=" + self.host
+        return "", self.host
 
     # ==================== 请求与解析 ====================
 
-    def _http(self, url, headers=None, timeout=15, retries=3):
+    def _http(self, url, headers=None, timeout=10, retries=2, deadline=None):
         """urllib GET，返回 (bytes, final_url)；自动解 gzip；空响应/异常自动重试（站点会限流，单次失败很常见）。"""
         h = dict(self.headers)
         if headers:
             h.update(headers)
         h.setdefault('Accept-Encoding', 'gzip, deflate')
         last = (b'', url)
+        deadline = deadline or (time.time() + timeout)
         for attempt in range(max(1, retries)):
+            timeout = min(timeout, max(0.5, deadline - time.time()))
+            if deadline - time.time() <= 0.3:
+                break
             try:
                 req = urllib.request.Request(url, headers=h, method='GET')
                 with urllib.request.urlopen(req, timeout=timeout, context=_SSL) as r:
@@ -398,6 +476,12 @@ class Spider(Spider):
                             raw = gzip.decompress(raw)
                         except Exception:
                             pass
+                    else:
+                        # 截断校验:Content-Length 对不上说明断流,重试而不是把半截图当成功
+                        _cl = r.headers.get('Content-Length')
+                        if _cl and str(_cl).isdigit() and len(raw) < int(_cl):
+                            last = (raw, r.geturl())
+                            raise IOError("truncated %d/%s" % (len(raw), _cl))
                     if raw and len(raw) > 500:
                         return raw, r.geturl()
                     last = (raw, r.geturl())
@@ -416,22 +500,26 @@ class Spider(Spider):
                     pass
             except Exception:
                 pass
-            if attempt < max(1, retries) - 1:
-                time.sleep(1.0 + attempt)
+            if attempt < max(1, retries) - 1 and deadline - time.time() > 1.5:
+                time.sleep(min(0.5, max(0.0, deadline - time.time() - 1)))
         return last
 
-    def _fetch(self, url):
-        """请求页面（urllib；优先用 TVBox 自带 fetch，失败再 urllib）"""
+    def _fetch(self, url, deadline=None):
+        """双通道共用同一总时限(默认10s),不再 fetch15s + urllib重试3x15s 叠乘。"""
+        deadline = deadline or (time.time() + 10)
         try:
             if hasattr(self, 'fetch'):
                 try:
-                    r = self.fetch(url, headers=self.headers, timeout=15)
+                    r = self.fetch(url, headers=self.headers,
+                                   timeout=max(0.5, min(6.0, deadline - time.time())))
                     t = r.text if hasattr(r, 'text') else str(r)
-                    if t:
+                    if t and len(t) > 500:
                         return t
                 except Exception:
                     pass
-            raw, _ = self._http(url)
+            if time.time() > deadline - 0.5:
+                return ""
+            raw, _ = self._http(url, deadline=deadline)
             return raw.decode('utf-8', 'ignore')
         except Exception:
             return ""
@@ -509,7 +597,7 @@ class Spider(Spider):
                         raw = self.aesimg(raw)
                 key = hashlib.md5(raw).hexdigest()
                 img_cache[key] = raw
-                return f"{self.getProxyUrl()}&type=cache&key={key}"
+                return f"{self.getProxyUrl()}&type=cache&key={key}&f=cover.jpg"
             except:
                 return ""
         
@@ -517,7 +605,7 @@ class Spider(Spider):
         if not url.startswith('http'):
             url = self._fix_url(url)
         
-        return f"{self.getProxyUrl()}&url={self.e64(url)}&type=img"
+        return f"{self.getProxyUrl()}&url={self.e64(url)}&type=img&f=cover.jpg"
 
     def _get_img(self, text, elem=None, html_content=None):
         """从HTML元素中提取图片URL"""
@@ -717,10 +805,18 @@ class Spider(Spider):
 
     def homeContent(self, filter):
         html, _ = self._fetch_page('')
-        if not html:
-            return {"class": self.classes, "list": [], "filters": {}}
-        videos = self._parse_list(html)
-        return {"class": self.classes, "list": videos[:30], "filters": {}}
+        if html:
+            # 从已抓的首页顺带解析全分类(不额外联网),替代 init 抓分类
+            seen, classes = set(), []
+            for m in re.finditer(r'<a[^>]+href="[^"]*/category/([^"/]+)/"[^>]*>([^<]+)</a>', html):
+                cid, name = m.group(1), m.group(2).strip()
+                if name and cid and len(name) < 20 and cid not in seen:
+                    seen.add(cid)
+                    classes.append({"type_id": cid, "type_name": name})
+            if len(classes) > len(self.classes):
+                self.classes = classes
+        videos = self._parse_list(html) if html else []
+        return {"class": self.classes, "list": videos[:30] or self._diag_card("首页失败"), "filters": {}}
 
     def homeVideoContent(self):
         html, _ = self._fetch_page('')
@@ -744,9 +840,10 @@ class Spider(Spider):
         
         html, _ = self._fetch_page(url.replace(self.host, ''))
         if not html:
-            return {"list": [], "page": pg, "pagecount": 1, "limit": 0, "total": 0}
-        
+            return {"list": self._diag_card() if pg == 1 else [], "page": pg, "pagecount": pg, "limit": 0, "total": 0}
         videos = self._parse_list(html, cid)
+        if not videos and pg == 1:
+            videos = self._diag_card("解析空")
         pagecount = self._extract_max_page(html)
         limit = len(videos) if videos else 24
         total = pagecount * limit
@@ -818,7 +915,9 @@ class Spider(Spider):
         _rel = url.replace(self.host, '') if url.startswith(self.host) else url
         html, _ = self._fetch_page(_rel)
         if not html:
-            return {"list": []}
+            return {"list": [{"vod_id": url, "vod_name": "51吃瓜 诊断", "vod_pic": "",
+                              "vod_content": getattr(self, "_diag", ""), "vod_play_from": "诊断",
+                              "vod_play_url": "提示$diag"}]}
         
         # 标题
         title = self._clean_html(self._extract_one(html, r'<h1[^>]*>([\s\S]*?)</h1>'))
@@ -878,20 +977,14 @@ class Spider(Spider):
         
         html, _ = self._fetch_page(url.replace(self.host, ''))
         if not html:
-            return {"list": [], "page": pg, "pagecount": 1, "limit": 0, "total": 0}
-        
+            return {"list": self._diag_card("搜索失败") if pg == 1 else [], "page": pg, "pagecount": pg, "limit": 0, "total": 0}
         videos = self._parse_list(html)
+        if not videos and pg == 1:
+            videos = self._diag_card("搜索无结果")
         pagecount = self._extract_max_page(html)
         limit = len(videos) if videos else 24
         total = pagecount * limit
-        
-        return {
-            "list": videos,
-            "page": pg,
-            "pagecount": pagecount or 1,
-            "limit": limit,
-            "total": total
-        }
+        return {"list": videos, "page": pg, "pagecount": pagecount or 1, "limit": limit, "total": total}
 
     # ==================== ✅ 播放优化 ====================
     def playerContent(self, flag, id, vipFlags):
@@ -900,7 +993,7 @@ class Spider(Spider):
         if id.startswith("http") and (".m3u8" in id or ".mp4" in id or ".flv" in id):
             if ".m3u8" in id:
                 try:
-                    proxy_url = f"{self.getProxyUrl()}&url={self.e64(id)}&type=m3u8"
+                    proxy_url = f"{self.getProxyUrl()}&url={self.e64(id)}&type=m3u8&f=play.m3u8"
                 except Exception:
                     proxy_url = id
                 return {
@@ -929,7 +1022,7 @@ class Spider(Spider):
                     u = self._fix_url(m.group(1).replace('\\/', '/'))
                     if ".m3u8" in u:
                         try:
-                            u = f"{self.getProxyUrl()}&url={self.e64(u)}&type=m3u8"
+                            u = f"{self.getProxyUrl()}&url={self.e64(u)}&type=m3u8&f=play.m3u8"
                         except Exception:
                             pass
                     return {
@@ -973,29 +1066,32 @@ class Spider(Spider):
                     return [200, mime, content]
                 return [404, 'text/plain', b'Expired']
             
-            # 图片代理 (带AES解密，urllib)
+            # 图片代理 (AES解密;urllib 截断时换宿主 fetch 通道再试)
             elif type_ == 'img':
                 real_url = self.d64(url) if not url.startswith('http') else url
-                content, _ = self._http(real_url, timeout=20)
-                # AES解密（有 Crypto 用 Crypto，没有用纯 Python 兜底）
-                if content and len(content) >= 16:
-                    try:
-                        dec = self.aesimg(content)
-                        if dec.startswith(b'\xff\xd8') or dec.startswith(b'\x89PNG'):
-                            content = dec
-                    except Exception:
-                        pass
-                # 检测MIME
-                if content.startswith(b'\xff\xd8'):
-                    mime = 'image/jpeg'
-                elif content.startswith(b'\x89PNG'):
-                    mime = 'image/png'
-                elif content.startswith(b'GIF8'):
-                    mime = 'image/gif'
-                else:
-                    mime = 'image/jpeg'
-                return [200, mime, content]
-            
+                def _try_dec(data):
+                    if data and len(data) >= 16:
+                        try:
+                            dec = self.aesimg(data)
+                            if dec.startswith((b'\xff\xd8', b'\x89PNG', b'GIF8')):
+                                return dec
+                        except Exception:
+                            pass
+                    return data if data and data.startswith((b'\xff\xd8', b'\x89PNG', b'GIF8')) else None
+                out = None
+                try:
+                    _r = self.fetch(real_url, headers=self.headers, timeout=8)
+                    out = _try_dec(getattr(_r, 'content', b'') or b'')
+                except Exception:
+                    out = None
+                if out is None:
+                    content, _ = self._http(real_url, timeout=8, retries=2)
+                    out = _try_dec(content)
+                if out is None:
+                    return [502, 'text/plain', b'img fetch/decrypt failed']
+                mime = 'image/png' if out.startswith(b'\x89PNG') else ('image/gif' if out.startswith(b'GIF8') else 'image/jpeg')
+                return [200, mime, out]
+
             # m3u8代理
             elif type_ == 'm3u8':
                 return self._m3_proxy(url)
@@ -1013,7 +1109,7 @@ class Spider(Spider):
         """m3u8代理 - 增强请求头提升速度（urllib）"""
         try:
             real_url = self.d64(url)
-            data_b, final = self._http(real_url, headers=self.play_headers, timeout=25, retries=5)
+            data_b, final = self._http(real_url, headers=self.play_headers, timeout=8, retries=2)
             data = data_b.decode('utf-8', 'ignore')
             base = (final or real_url).rsplit('/', 1)[0]
             lines = []
@@ -1021,7 +1117,7 @@ class Spider(Spider):
                 if '#EXT' not in line and line.strip():
                     if not line.startswith('http'):
                         line = f"{base}/{line}"
-                    lines.append(f"{self.getProxyUrl()}&url={self.e64(line)}&type=ts")
+                    lines.append(f"{self.getProxyUrl()}&url={self.e64(line)}&type=ts&f=seg.ts")
                 else:
                     lines.append(line)
             return [200, "application/vnd.apple.mpegurl", '\n'.join(lines).encode('utf-8')]
@@ -1032,7 +1128,7 @@ class Spider(Spider):
         """ts分片代理 - 增强请求头提升速度（urllib）"""
         try:
             real_url = self.d64(url)
-            data_b, _ = self._http(real_url, headers=self.play_headers, timeout=25, retries=4)
+            data_b, _ = self._http(real_url, headers=self.play_headers, timeout=8, retries=1)
             return [200, 'video/mp2t', data_b]
         except Exception as e:
             return [404, 'text/plain', str(e).encode()]

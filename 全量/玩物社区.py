@@ -12,6 +12,7 @@ import re
 import time
 from urllib.parse import quote, quote_plus, unquote, urljoin
 from bs4 import BeautifulSoup
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from base.spider import Spider as BaseSpider
 
 
@@ -55,8 +56,11 @@ class Spider(BaseSpider):
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         }
 
+        # init 轻量: 域名竞速懒加载到首次业务调用
+        self._dl = 0
+        self._domain_checked = bool(self.site_url)
         if not self.site_url:
-            self.site_url = self._get_working_domain()
+            self.site_url = self.DOMAINS[0]
 
         # 动态设置 Referer
         self.headers["Referer"] = f"{self.site_url}/"
@@ -66,94 +70,146 @@ class Spider(BaseSpider):
         self.u_param_pattern_alt = re.compile(r'u=([a-zA-Z0-9%_\.-]+)')
         self.m3u8_pattern = re.compile(r'(https?://[^"\']+\.m3u8[^"\']*)', re.IGNORECASE)
 
+    def _begin(self, budget=12, soft=False):
+        # 入口强制重置(上一调用的剩余预算不能截断本次); 内部 soft 不重置
+        if soft and getattr(self, "_dl", 0) > time.time():
+            return
+        self._dl = time.time() + budget
+    def _remain(self):
+        dl = getattr(self, "_dl", 0)
+        return max(0.0, dl - time.time()) if dl else 12.0
+    def _diag(self, msg, pg=1):
+        return {'list': [{'vod_id': 'diagnostic', 'vod_name': '⚠ 玩物社区 暂无内容/加载失败',
+                'vod_pic': '', 'vod_remarks': msg}], 'page': pg, 'pagecount': 1, 'limit': 1, 'total': 1}
+    def _ensure_domain(self):
+        if not getattr(self, "_domain_checked", False):
+            self._domain_checked = True
+            self.site_url = self._get_working_domain()
+            self.headers["Referer"] = f"{self.site_url}/"
+
     # ---------- 域名动态探测与切换核心 ----------
 
+    def _race_domains(self, domains):
+        """并行竞速 /videos/new/, 真实列表 (video-preview/li.group) 才算活。"""
+        domains = [d.rstrip("/") for d in domains if d]
+        if not domains or self._remain() < 1:
+            return ""
+        ex = ThreadPoolExecutor(max_workers=min(10, len(domains)))
+        try:
+            futs = {ex.submit(self._test_connectivity, d): d for d in domains}
+            for fut in as_completed(futs, timeout=max(1, self._remain())):
+                try:
+                    ok = fut.result()
+                except Exception:
+                    ok = False
+                if ok:
+                    return futs[fut]
+        except Exception:
+            pass
+        finally:
+            ex.shutdown(wait=False)
+        return ""
+
     def _get_working_domain(self):
-        for domain in self.DOMAINS:
-            url = domain.rstrip("/")
-            if self._test_connectivity(url):
-                return url
-
-        parsed_domains = self._fetch_domains_from_publish_pages()
-        for domain in parsed_domains:
-            if domain not in self.DOMAINS:
-                self.DOMAINS.append(domain)
-            url = domain.rstrip("/")
-            if self._test_connectivity(url):
-                return url
-
-        return self.DOMAINS[0]
+        self._begin(12, soft=True)
+        # 默认域名先试 (省流量); 死了才并行竞速其余候选
+        if self._test_connectivity(self.DOMAINS[0]):
+            return self.DOMAINS[0]
+        win = self._race_domains(self.DOMAINS[1:])
+        if win:
+            return win
+        if self._remain() < 2:
+            return self.DOMAINS[0]
+        parsed = self._fetch_domains_from_publish_pages()
+        for d in parsed:
+            if d not in self.DOMAINS:
+                self.DOMAINS.append(d)
+        win = self._race_domains([d for d in parsed if d not in self.DOMAINS[:10]][:12] or parsed[:12])
+        return win or self.DOMAINS[0]
 
     def _test_connectivity(self, domain):
         try:
-            res = self.fetch(f"{domain}/videos/new/", headers=self.headers, timeout=5)
-            if res and hasattr(res, 'status_code') and res.status_code == 200 and len(res.text) > 500:
-                return True
-            if res and isinstance(res, str) and len(res) > 500:
-                return True
+            res = self.fetch(f"{domain}/videos/new/", headers=self.headers,
+                             timeout=min(5, max(1, self._remain())))
+            text = res.text if hasattr(res, 'text') else (res if isinstance(res, str) else "")
+            status = getattr(res, 'status_code', 200 if text else 0)
+            return status == 200 and len(text) > 500 and (
+                'video-preview' in text or 'group' in text or '/videos/' in text)
         except Exception:
-            pass
-        return False
+            return False
 
     def _fetch_domains_from_publish_pages(self):
-        extracted_domains = []
-        for pub_url in self.PUBLISH_PAGES:
+        # 发布页并行拉 (原串行 2页×(8+8)s); 移动打不开时受总时限封顶直接放弃
+        def _one(pub_url):
+            out = []
             try:
-                res = self.fetch(pub_url, headers=self.headers, timeout=8)
-                if not res:
-                    continue
-
-                html = res.text if hasattr(res, 'text') else str(res)
+                res = self.fetch(pub_url, headers=self.headers, timeout=min(5, max(1, self._remain())))
+                html = res.text if hasattr(res, 'text') else (str(res) if res else "")
                 if not html:
-                    continue
-
-                js_match = re.search(r'src=["\']?(publish\.js[^"\'\s>]*)"\']?', html)
-                if js_match:
-                    js_url = urljoin(pub_url, js_match.group(1))
-                    js_res = self.fetch(js_url, headers=self.headers, timeout=8)
+                    return out
+                m = re.search(r'src=["\']?(publish\.js[^"\'\s>]*)["\']?', html)
+                if m and self._remain() > 1:
+                    js_res = self.fetch(urljoin(pub_url, m.group(1)), headers=self.headers,
+                                        timeout=min(5, max(1, self._remain())))
                     if js_res:
-                        js_text = js_res.text if hasattr(js_res, 'text') else str(js_res)
-                        html += "\n" + js_text
-
-                found = re.findall(r'https?://[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}', html)
-                for d in found:
-                    d_clean = d.rstrip("/")
-                    if (
-                        "github.io" not in d_clean 
-                        and "pages.dev" not in d_clean 
-                        and d_clean not in extracted_domains
-                    ):
-                        extracted_domains.append(d_clean)
+                        html += "\n" + (js_res.text if hasattr(js_res, 'text') else str(js_res))
+                for d in re.findall(r'https?://[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}', html):
+                    d = d.rstrip("/")
+                    if "github.io" not in d and "pages.dev" not in d and d not in out:
+                        out.append(d)
             except Exception:
-                continue
-        return extracted_domains
+                pass
+            return out
+        extracted = []
+        ex = ThreadPoolExecutor(max_workers=len(self.PUBLISH_PAGES))
+        try:
+            futs = [ex.submit(_one, u) for u in self.PUBLISH_PAGES]
+            for fut in as_completed(futs, timeout=max(1, self._remain())):
+                try:
+                    for d in fut.result():
+                        if d not in extracted:
+                            extracted.append(d)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        finally:
+            ex.shutdown(wait=False)
+        return extracted
 
     def _fetch_html_safe(self, path_or_url):
+        self._begin(12, soft=True)
+        self._ensure_domain()
         if path_or_url.startswith("http"):
             url = path_or_url
         else:
             if not path_or_url.startswith("/"):
                 path_or_url = "/" + path_or_url
             url = f"{self.site_url}{path_or_url}"
-
         html = self._fetch_html(url)
-        if html:
+        if html and len(html) >= 500:
             return html
-
-        self.site_url = self._get_working_domain()
+        if self._remain() < 2:
+            return html or ""
+        # 当前域名失效: 并行竞速其余候选 (原串行逐个探+发布页, 最坏分钟级)
+        win = self._race_domains([d for d in self.DOMAINS if d.rstrip("/") != self.site_url])
+        if not win:
+            return html or ""
+        self.site_url = win
         self.headers["Referer"] = f"{self.site_url}/"
-
         if not path_or_url.startswith("http"):
             url = f"{self.site_url}{path_or_url}"
         return self._fetch_html(url)
 
     def _fetch_html(self, url):
         try:
-            res = self.fetch(url, headers=self.headers, timeout=8)
+            res = self.fetch(url, headers=self.headers, timeout=min(8, max(1, self._remain())))
             if not res:
                 return ""
             if isinstance(res, str):
                 return res
+            if getattr(res, 'status_code', 200) != 200:
+                return ""
             return res.text if hasattr(res, 'text') else str(res)
         except Exception:
             return ""
@@ -334,7 +390,7 @@ class Spider(BaseSpider):
             )
 
         try:
-            res = self.fetch(api_url, headers=api_headers, timeout=10)
+            res = self.fetch(api_url, headers=api_headers, timeout=min(8, max(1, self._remain())))
             if not res:
                 return ""
 
@@ -383,6 +439,7 @@ class Spider(BaseSpider):
     # ---------- 业务核心方法 ----------
 
     def homeContent(self, filter):
+        self._begin(12)
         result = {}
         classes = [
             {"type_id": "discover_all", "type_name": "发现"},
@@ -488,11 +545,13 @@ class Spider(BaseSpider):
         return result
 
     def homeVideoContent(self):
+        self._begin(12)
         html = self._fetch_html_safe("/videos/popular/")
         videos = self._parse_video_list(html)
-        return {"list": videos}
+        return {"list": videos} if videos else self._diag('首页无返回：域名/网络异常，稍后重试或检查 VPN')
 
     def categoryContent(self, tid, pg, filter, extend):
+        self._begin(12)
         result = {}
         page = int(pg) if pg else 1
 
@@ -547,6 +606,8 @@ class Spider(BaseSpider):
         else:
             items = self._parse_video_list(html)
 
+        if not items and page <= 1:
+            return self._diag('分类无返回：域名/网络异常，稍后重试或检查 VPN', page)
         result["page"] = page
         result["pagecount"] = page + 1 if len(items) > 0 else page
         result["limit"] = len(items)
@@ -555,12 +616,13 @@ class Spider(BaseSpider):
         return result
 
     def detailContent(self, array):
+        self._begin(12)
         if not array:
-            return {"list": []}
+            return self._diag('无效ID')
         vod_id = array[0]
         html = self._fetch_html_safe(vod_id)
         if not html:
-            return {"list": []}
+            return self._diag('详情无返回：域名/网络异常，稍后重试')
 
         soup = BeautifulSoup(html, 'html.parser')
 
@@ -621,6 +683,7 @@ class Spider(BaseSpider):
         return {"list": [vod]}
 
     def searchContent(self, key, quick, pg="1"):
+        self._begin(12)
         page = int(pg) if pg else 1
         clean_key = quote(key)
         path = (
@@ -630,9 +693,12 @@ class Spider(BaseSpider):
         )
         html = self._fetch_html_safe(path)
         videos = self._parse_video_list(html)
-        return {"list": videos}
+        if not videos and page <= 1:
+            return self._diag('未找到「%s」或搜索无返回：换词或稍后重试' % key, page)
+        return {"list": videos, "page": page, "pagecount": page + 1 if videos else page, "limit": len(videos), "total": len(videos)}
 
     def playerContent(self, flag, id, vipFlags):
+        self._begin(12)
         play_headers = {
             "User-Agent": self.headers["User-Agent"],
             "Referer": f"{self.site_url}/",
@@ -647,19 +713,19 @@ class Spider(BaseSpider):
                     return {
                         "parse": 0,
                         "url": real_url,
-                        "header": json.dumps(play_headers),
+                        "header": play_headers,
                     }
 
             return {
                 "parse": 1,
                 "url": id,
-                "header": json.dumps(play_headers),
+                "header": play_headers,
             }
 
         return {
             "parse": 0,
             "url": id,
-            "header": json.dumps(play_headers),
+            "header": play_headers,
         }
 
     # ==================== HTML 解析辅助函数 ====================
@@ -1043,7 +1109,7 @@ class Spider(BaseSpider):
         }
 
         try:
-            res = self.fetch(url, headers=img_headers, allow_redirects=True, timeout=15)
+            res = self.fetch(url, headers=img_headers, allow_redirects=True, timeout=8)
             content = res.content if res else b""
 
             if not content or len(content) < 100:
@@ -1079,7 +1145,7 @@ class Spider(BaseSpider):
         proxy_base = self.getProxyUrl()
         if proxy_base:
             safe_url = quote_plus(raw_pic_url)
-            return f"{proxy_base}&action=pic&url={safe_url}"
+            return f"{proxy_base}&action=pic&url={safe_url}&f=cover.jpg"
         else:
             return f"{raw_pic_url}@Referer={self.site_url}/"
 

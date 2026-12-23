@@ -403,7 +403,7 @@ class Spider(BaseSpider):
         if not url or not base or not _b64:
             return base or url
         sep = "&" if "?" in base else "?"
-        return base + sep + "type=img&url=" + _b64.b64encode(url.encode("utf-8")).decode()
+        return base + sep + "type=img&url=" + _b64.b64encode(url.encode("utf-8")).decode() + "&f=cover.jpg"
 
     def localProxy(self, param):
         params = dict(param) if isinstance(param, dict) else {}
@@ -535,7 +535,47 @@ class Spider(BaseSpider):
                     return mm.group(1)
         return ""
 
-    def _discover_host(self):
+    def _diag_card(self, what="列表失败"):
+        return [{"vod_id": "diag", "vod_name": "MissAV 诊断", "vod_pic": "",
+                 "vod_remarks": (what + " " + getattr(self, "_diag", ""))[:90]}]
+
+    def _discover_host(self, deadline=None, force=False):
+        """导航站三枚并行竞速(共用时限),只在直连失败后作兜底调用。"""
+        if self._custom_host:
+            return self.host
+        if self._discovered and not force:
+            return self._discovered
+        if not force:
+            cached = self.local.get(HOST_CACHE_KEY, "")
+            if cached and str(cached).startswith("http"):
+                self._discovered = str(cached).strip().rstrip("/")
+                self.host = self._discovered
+                return self._discovered
+        deadline = deadline or (_time.time() + 5)
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        def one(nav):
+            left = max(0.5, min(4.0, deadline - _time.time()))
+            return self._host_from_nav(self._http(nav, nav + "/", timeout_ms=int(left * 1000)))
+        ex = ThreadPoolExecutor(max_workers=len(NAV_URLS))
+        try:
+            futs = [ex.submit(one, nav) for nav in NAV_URLS]
+            for f in as_completed(futs, timeout=max(0.5, deadline - _time.time())):
+                host = f.result()
+                if host:
+                    self._discovered = host
+                    self.host = host
+                    self._discovery_done = True
+                    self.local.set(HOST_CACHE_KEY, host)
+                    return host
+        except Exception:
+            pass
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
+        self._discovery_done = True
+        return DEFAULT_HOST
+
+    def _active_host(self):
+        # 直连优先:缓存/默认域名直接用,不先打导航站(移动打不开导航就白等5s)
         if self._custom_host:
             return self.host
         if self._discovered:
@@ -545,35 +585,7 @@ class Spider(BaseSpider):
             self._discovered = str(cached).strip().rstrip("/")
             self.host = self._discovered
             return self._discovered
-        if self._discovery_done:
-            return DEFAULT_HOST
-        try:
-            idx = int(self.local.get(NAV_IDX_KEY, "0") or 0)
-        except Exception:
-            idx = 0
-        nav = NAV_URLS[idx % len(NAV_URLS)]
-        self.local.set(NAV_IDX_KEY, str((idx + 1) % len(NAV_URLS)))
-        res = self._http(nav, nav + "/", timeout_ms=PROBE_TIMEOUT_MS)
-        host = self._host_from_nav(res)
-        if host:
-            self._discovered = host
-            self.host = host
-            self._nav_failures = 0
-            self.local.set(HOST_CACHE_KEY, host)
-            return host
-        self._nav_failures += 1
-        if self._nav_failures >= len(NAV_URLS):
-            self._discovery_done = True
         return DEFAULT_HOST
-
-    def _active_host(self):
-        if self._custom_host:
-            return self.host
-        if self._discovered:
-            return self._discovered
-        if self._discovery_done:
-            return DEFAULT_HOST
-        return self._discover_host()
 
     def _http(self, target_url, referer, timeout_ms=None):
         if not target_url:
@@ -677,26 +689,37 @@ class Spider(BaseSpider):
         return urljoin(base + "/", target)
 
     def _fetch_page(self, target_url, referer=None):
+        """共享总时限12s:直连 -> 失败才并行导航发现新域名 -> 换域名重试。
+        原:导航5s+取页8s+同址重试8s+导航5s+取页8s=34s。"""
+        deadline = _time.time() + 12
         base = self._active_host()
         full = self._resolve_url(target_url, base)
         ref = referer if referer is not None else (base + "/")
-        res = self._http(full, ref)
-        if res["code"] and 200 <= res["code"] < 300 and res["text"]:
-            return (res["text"], base, res["final_url"] or full)
-        if res["code"] == -1 or res["code"] >= 500:
-            res = self._http(full, ref)
-            if res["code"] and 200 <= res["code"] < 300 and res["text"]:
-                return (res["text"], base, res["final_url"] or full)
+
+        def attempt(url, b):
+            left = deadline - _time.time()
+            if left <= 0.5:
+                return None
+            res = self._http(url, b + "/", timeout_ms=int(min(8.0, left) * 1000))
+            if res["code"] and 200 <= res["code"] < 300 and res["text"] and len(res["text"]) > 1000:
+                return (res["text"], b, res["final_url"] or url)
+            self._diag = "host=%s code=%s %s" % (b, res.get("code"), res.get("err", ""))[:80]
+            return None
+
+        got = attempt(full, base)
+        if got:
+            return got
+        if not self._custom_host and _time.time() < deadline - 2:
             self._discovered = ""
-            self._discovery_done = False
-            self._nav_failures = 0
             self.local.set(HOST_CACHE_KEY, "")
-            base2 = self._active_host()
-            healed = ORIGIN_PREFIX_RE.sub(base2, full)
-            res2 = self._http(healed, base2 + "/")
-            if res2["code"] and 200 <= res2["code"] < 300 and res2["text"]:
-                return (res2["text"], base2, res2["final_url"] or healed)
-            return ("", base2, healed)
+            base2 = self._discover_host(deadline=min(deadline - 1, _time.time() + 4), force=True)
+            for b in dict.fromkeys([base2, DEFAULT_HOST]):
+                if b == base:
+                    continue
+                healed = ORIGIN_PREFIX_RE.sub(b, full)
+                got = attempt(healed, b)
+                if got:
+                    return got
         return ("", base, full)
 
     def _mime_of(self, data):
@@ -858,9 +881,9 @@ class Spider(BaseSpider):
                 "total": len(items),
             }
         return {
-            "list": [],
+            "list": self._diag_card() if page == 1 else [],
             "page": page,
-            "pagecount": 1,
+            "pagecount": page,
             "limit": PAGE_SIZE,
             "total": 0,
         }
@@ -1077,7 +1100,10 @@ class Spider(BaseSpider):
         try:
             responses = [self._detail(video_id) for video_id in ids]
         except Exception as exc:
-            return {"list": [], "msg": str(exc)}
+            vid = str(ids[0]) if ids else "diag"
+            return {"list": [{"vod_id": vid, "vod_name": "MissAV 诊断", "vod_pic": "",
+                              "vod_content": str(exc) + " " + getattr(self, "_diag", ""),
+                              "vod_play_from": "诊断", "vod_play_url": "提示$diag"}], "msg": str(exc)}
         return {
             **responses[0],
             "list": [item for response in responses for item in response["list"]],

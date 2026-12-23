@@ -32,7 +32,9 @@ except Exception:
             pass
 
 
-BASE = 'https://www.aidouyin.one'
+HOSTS = ['https://www.aidouyin.one', 'https://aidouyin.one']
+BASE = HOSTS[0]
+_DEADLINE = [0.0]  # 共享总时限: 入口 _begin 设置, 所有 _fetch 共用
 NAME = '爱抖音短剧'
 
 UA = ('Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 '
@@ -83,27 +85,65 @@ def _decode(raw):
     return raw.decode('utf-8', 'ignore')
 
 
-def _fetch(url, timeout=12, tries=2):
-    """GET 一个地址，返回文本；失败返回空串（绝不抛异常给 TVBox）。"""
-    for i in range(tries + 1):
-        try:
-            _throttle()
-            req = urllib.request.Request(url, headers=_HEADERS)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read()
-                enc = (resp.headers.get('Content-Encoding') or '').lower()
-                if 'gzip' in enc:
-                    try:
-                        raw = gzip.decompress(raw)
-                    except Exception:
-                        pass
-            return _decode(raw)
-        except urllib.error.HTTPError as e:
-            if e.code in (404, 410):
+def _begin(budget=12, soft=False):
+    if soft and _DEADLINE[0] > time.time():
+        return
+    _DEADLINE[0] = time.time() + budget
+
+
+def _remain():
+    return max(0.0, _DEADLINE[0] - time.time()) if _DEADLINE[0] else 12.0
+
+
+def _diag(msg, pg=1):
+    return {'list': [{'vod_id': 'diagnostic', 'vod_name': '⚠ 爱抖音短剧 暂无内容/加载失败',
+            'vod_pic': '', 'vod_remarks': msg}], 'page': pg, 'pagecount': 1, 'limit': 1, 'total': 1}
+
+
+def _fetch_one(url, timeout):
+    try:
+        _throttle()
+        req = urllib.request.Request(url, headers=_HEADERS)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if getattr(resp, 'status', 200) != 200:
                 return ''
-            time.sleep(0.5)
-        except Exception:
-            time.sleep(0.5)
+            raw = resp.read()
+            enc = (resp.headers.get('Content-Encoding') or '').lower()
+            if 'gzip' in enc:
+                try:
+                    raw = gzip.decompress(raw)
+                except Exception:
+                    pass
+        txt = _decode(raw)
+        return txt if len(txt) >= 200 else ''
+    except Exception:
+        return ''
+
+
+def _fetch(url, timeout=8, tries=0):
+    """主域名一次 (原 tries=2×12s 串行, home 两次 fetch 最坏 ~68s);
+    失败时其余候选域名竞速同一路径。全部受 12s 共享总时限封顶。"""
+    global BASE
+    if _remain() < 1.5:
+        return ''
+    txt = _fetch_one(url, min(timeout, max(0.5, _remain() - 0.3)))
+    if txt:
+        return txt
+    path = None
+    for h in HOSTS + [BASE]:
+        if url.startswith(h):
+            path = url[len(h):] or '/'
+            break
+    if path is None:
+        return ''
+    for h in HOSTS:
+        if url.startswith(h) or _remain() < 1:
+            continue
+        txt = _fetch_one(h + path, min(timeout, max(0.5, _remain() - 0.3)))
+        if txt and ('video-card' in txt or 'feed' in txt or '<html' in txt.lower()):
+            BASE = h
+            _HEADERS['Referer'] = h + '/'
+            return txt
     return ''
 
 
@@ -121,7 +161,7 @@ def _txt(s):
 
 def _fix_pic(u):
     u = (u or '').strip()
-    if not u:
+    if not u or u.startswith('data:'):
         return ''
     u = _html.unescape(u)
     if u.startswith('//'):
@@ -238,6 +278,8 @@ def _discover_tags():
     if cached:
         return cached
     tags = []
+    if _remain() < 4:
+        return _cache_set('tags', list(DEFAULT_TAGS), 60)
     page = _fetch(BASE + '/discover')
     for m in re.finditer(
             r'<a\b[^>]*class=["\'][^"\']*\btag\b[^"\']*["\'][^>]*>(.*?)</a>',
@@ -276,7 +318,7 @@ def _feed_page(pg):
     offset = max(0, (pg - 1) * 20)
     d = _feed_json('%s/feed.json?limit=20&offset=%d' % (BASE, offset))
     if not d:
-        return {'list': [], 'page': pg, 'pagecount': pg, 'limit': 20, 'total': 0}
+        return _diag('短视频接口无返回：域名/网络异常，稍后重试或检查 VPN', pg) if pg <= 1 else {'list': [], 'page': pg, 'pagecount': pg, 'limit': 20, 'total': 0}
     vlist = []
     for it in (d.get('items') or []):
         name = (it.get('name') or '').strip() or ('短视频 %s' % it.get('id'))
@@ -340,6 +382,21 @@ class Spider(_TVBoxSpider):
 
     def init(self, extend=''):
         _CACHE.clear()
+        global BASE
+        try:
+            h = ''
+            if isinstance(extend, str) and extend.strip().startswith('{'):
+                h = (json.loads(extend) or {}).get('host') or ''
+            elif isinstance(extend, str) and extend.startswith('http'):
+                h = extend
+            if h:
+                h = h.rstrip('/')
+                if h not in HOSTS:
+                    HOSTS.insert(0, h)
+                BASE = h
+                _HEADERS['Referer'] = h + '/'
+        except Exception:
+            pass
         return None
 
     def destroy(self):
@@ -347,6 +404,7 @@ class Spider(_TVBoxSpider):
 
     # ── 首页 ────────────────────────────────────────────────────────────
     def homeContent(self, filter=False):
+        _begin(11)
         try:
             classes = [
                 {'type_id': '57', 'type_name': '成人短剧'},
@@ -356,7 +414,7 @@ class Spider(_TVBoxSpider):
                 classes.append({'type_id': 'tag:' + kw, 'type_name': '标签·' + kw})
             items = []
             try:
-                items = _parse_cards(_fetch(BASE + '/'))[:12]
+                items = _parse_cards(_fetch(BASE + '/'))[:12] if _remain() > 2 else []
             except Exception:
                 items = []
             return {'class': classes, 'filters': {}, 'list': items}
@@ -366,14 +424,17 @@ class Spider(_TVBoxSpider):
                     'filters': {}, 'list': []}
 
     def homeVideoContent(self):
+        _begin(11)
         try:
             page = _fetch(BASE + '/')
-            return {'list': _parse_cards(page)}
+            lst = _parse_cards(page)
+            return {'list': lst} if lst else _diag('首页无返回：域名/网络异常，稍后重试或检查 VPN')
         except Exception:
-            return {'list': []}
+            return _diag('首页加载异常，稍后重试')
 
     # ── 分类内容 ────────────────────────────────────────────────────────
     def categoryContent(self, tid='', pg='1', filter=False, extend=None):
+        _begin(11)
         tid = str(tid or '').strip()
         try:
             pg = max(1, int(pg or 1))
@@ -390,20 +451,25 @@ class Spider(_TVBoxSpider):
                     return {'list': [], 'page': pg, 'pagecount': 0, 'limit': 0, 'total': 0}
                 url = '%s/video_search/%s_1.html' % (BASE, urllib.parse.quote(kw, safe=''))
                 vlist = _parse_cards(_fetch(url))
+                if not vlist and pg <= 1:
+                    return _diag('标签「%s」无返回：域名/网络异常，稍后重试' % kw, pg)
                 return {'list': vlist, 'page': pg, 'pagecount': 1,
                         'limit': len(vlist) or 30, 'total': len(vlist)}
 
             # 默认：成人短剧（tid=57）
             page = _fetch('%s/?page=%d' % (BASE, pg))
             vlist = _parse_cards(page)
-            pc = _page_count(page, pg)
+            if not vlist and pg <= 1:
+                return _diag('分类无返回：域名/网络异常，稍后重试或检查 VPN', pg)
+            pc = _page_count(page, pg) if vlist else pg
             return {'list': vlist, 'page': pg, 'pagecount': pc,
                     'limit': len(vlist) or 30, 'total': 0}
         except Exception:
-            return {'list': [], 'page': pg, 'pagecount': pg, 'limit': 30, 'total': 0}
+            return _diag('分类加载异常，稍后重试', pg) if pg <= 1 else {'list': [], 'page': pg, 'pagecount': pg, 'limit': 30, 'total': 0}
 
     # ── 详情 ────────────────────────────────────────────────────────────
     def detailContent(self, ids=None):
+        _begin(11)
         vid = ''
         if isinstance(ids, (list, tuple)):
             vid = str(ids[0]) if ids else ''
@@ -412,17 +478,17 @@ class Spider(_TVBoxSpider):
         vid = vid.strip()
         try:
             if not vid:
-                return {'list': []}
+                return _diag('无效ID')
             if vid.startswith('feed:'):
                 return self._feed_detail(vid[5:])
             return self._drama_detail(vid)
         except Exception:
-            return {'list': []}
+            return _diag('详情加载异常，稍后重试')
 
     def _feed_detail(self, fid):
         it = _feed_item(fid)
         if not it:
-            return {'list': []}
+            return _diag('详情无返回：域名/网络异常，稍后重试')
         name = (it.get('name') or '').strip() or ('短视频 %s' % fid)
         url = (it.get('url') or '').strip()
         return {'list': [{
@@ -439,7 +505,7 @@ class Spider(_TVBoxSpider):
         url = vid if vid.startswith('http') else (BASE + vid)
         page = _fetch(url)
         if not page:
-            return {'list': []}
+            return _diag('详情无返回：域名/网络异常，稍后重试')
 
         title = ''
         tm = re.search(r'<h1[^>]*id=["\']?titleH["\']?[^>]*>(.*?)</h1>', page, re.S | re.I)
@@ -504,6 +570,7 @@ class Spider(_TVBoxSpider):
 
     # ── 搜索 ────────────────────────────────────────────────────────────
     def searchContent(self, key='', quick=False, pg='1'):
+        _begin(11)
         kw = str(key or '').strip()
         if not kw:
             return {'list': []}
@@ -512,6 +579,8 @@ class Spider(_TVBoxSpider):
         try:
             for u in ('%s/video_search/%s_1.html' % (BASE, q),
                       '%s/video_search/%s_1.html?kind=feed' % (BASE, q)):
+                if _remain() < 1:
+                    break
                 for v in _parse_cards(_fetch(u)):
                     if v['vod_id'] in seen:
                         continue
@@ -519,10 +588,11 @@ class Spider(_TVBoxSpider):
                     out.append(v)
         except Exception:
             pass
-        return {'list': out}
+        return {'list': out} if out else _diag('未找到「%s」或搜索无返回：换词或稍后重试' % kw)
 
     # ── 播放 ────────────────────────────────────────────────────────────
     def playerContent(self, flag='', id='', vipFlags=None):
+        _begin(11)
         raw = str(id or '').strip()
         if not raw:
             return {'parse': 0, 'playUrl': '', 'url': '', 'header': {}}
@@ -558,7 +628,20 @@ class Spider(_TVBoxSpider):
 
     # ── 其它接口 ────────────────────────────────────────────────────────
     def localProxy(self, param=None):
-        return None
+        # 封面代理别名: ?url=<图>&f=cover.jpg
+        param = param or {}
+        url = urllib.parse.unquote(str(param.get('url') or param.get('pic') or ''))
+        if not url.startswith('http'):
+            return [404, 'text/plain', b'not used']
+        try:
+            req = urllib.request.Request(url, headers=_HEADERS)
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = resp.read()
+                if data:
+                    return [200, resp.headers.get('Content-Type') or 'image/jpeg', data]
+        except Exception:
+            pass
+        return [502, 'text/plain', b'cover fetch failed']
 
     def isVideoFormat(self, url):
         u = str(url or '').lower()

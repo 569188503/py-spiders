@@ -1,6 +1,7 @@
 #!/usr/bin/python
 import base64
 import json
+import time
 import re
 import requests
 from urllib.parse import quote, urljoin
@@ -61,70 +62,107 @@ class Spider(Spider):
         self.session.headers.update(self.headers)
     def _hosts(self):
         return list(dict.fromkeys([self.host] + self.backup_hosts + self.shield))
-    def _resolve_readme(self):
+    def _diag_card(self, what="列表失败"):
+        return [{"vod_id": "diag", "vod_name": "91JAV 诊断", "vod_pic": "",
+                 "vod_remarks": (what + " " + getattr(self, "_diag", ""))[:90]}]
+
+    def _resolve_readme(self, deadline=None):
+        """两份 README 并行读(共用时限);只抠候选域名不逐个探测,
+        真伪由随后 _get 竞速真实列表判定。原串行 15+10xN 可达分钟级。"""
         if self._readme_done:
             return
         self._readme_done = True
-        for ru in self.readmes:
+        deadline = deadline or (time.time() + 6)
+
+        def one(ru):
             try:
-                r = self.session.get(ru, headers=self.headers, timeout=15, verify=False, proxies=self.session.proxies or None)
-                if r.status_code != 200 or not r.text:
-                    continue
-                txt = r.text
-                targets = []
-                m = re.search(r'91JAV\s*国内备用地址\s*[：:]\s*(https?://[^\s<>"\'\)]+)', txt)
-                if m:
-                    targets.append(("redirect", m.group(1).rstrip("/")))
-                m = re.search(r'91JAV\s*国内最新网址\s+(https?://[^\s<>"\'\)]+)', txt)
-                if m:
-                    targets.append(("publish", m.group(1).rstrip("/")))
-                m = re.search(r'91JAV\s*海外永久地址[^v]*?（需要VPN）\s*(https?://[^\s<>"\'\)]+)', txt)
-                if m:
-                    targets.append(("direct", m.group(1).rstrip("/")))
-                for typ, u in targets:
-                    if u in self.backup_hosts or u in self.shield or u == self.host or "gitlab" in u or "t.me" in u or "app" in u or "msugpac" in u or "pm.me" in u:
-                        continue
-                    try:
-                        if typ == "redirect":
-                            rr = self.session.get(u, headers=self.headers, timeout=10, verify=False, allow_redirects=True, proxies=self.session.proxies or None)
-                            fm = re.match(r"(https?://[^/]+)", rr.url)
-                            final = fm.group(1) if fm else u
-                            if rr.status_code == 200 and ("bind_video_img" in rr.text or "/videos/" in rr.text) and final not in self.backup_hosts and final != self.host:
-                                self.backup_hosts.append(final)
-                        elif typ == "publish":
-                            pub = self.session.get(u, headers=self.headers, timeout=10, verify=False, proxies=self.session.proxies or None)
-                            if pub.status_code == 200:
-                                for line in re.findall(r'https?://[^"\'\s<>]+', pub.text):
-                                    lu = line.rstrip("'\".,;")
-                                    if ("cloudfront" in lu or "zbywlcc" in lu or "okknubyz" in lu or "gyqspl" in lu) and lu not in self.backup_hosts and lu != self.host:
-                                        self.backup_hosts.append(lu)
-                        else:
-                            rr = self.session.get(u + "/theme/detail/3/update/", headers=self.headers, timeout=10, verify=False, allow_redirects=True, proxies=self.session.proxies or None)
-                            fm = re.match(r"(https?://[^/]+)", rr.url)
-                            final = fm.group(1) if fm else u
-                            if rr.status_code == 200 and ("bind_video_img" in rr.text or "/videos/" in rr.text) and final not in self.backup_hosts and final != self.host:
-                                self.backup_hosts.append(final)
-                    except Exception:
-                        continue
+                r = requests.get(ru, headers=self.headers,
+                                 timeout=max(0.5, min(5.0, deadline - time.time())), verify=False)
+                return r.text if r.status_code == 200 else ""
             except Exception:
-                continue
-    def _get(self, url):
+                return ""
+
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        ex = ThreadPoolExecutor(max_workers=2)
+        texts = []
+        try:
+            futs = [ex.submit(one, ru) for ru in self.readmes]
+            for f in as_completed(futs, timeout=max(0.5, deadline - time.time())):
+                texts.append(f.result())
+        except Exception:
+            pass
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
+        for txt in texts:
+            for u in re.findall(r"https?://[^\s<>\"'\)]+", txt or ""):
+                u = u.rstrip("/.,;")
+                m = re.match(r"(https?://[^/]+)", u)
+                if not m:
+                    continue
+                origin = m.group(1)
+                if any(x in origin for x in ("gitlab", "t.me", "pm.me")):
+                    continue
+                if any(k in origin for k in ("zbywlcc", "cloudfront", "okknubyz", "gyqspl")) \
+                        and origin not in self.backup_hosts and origin != self.host:
+                    self.backup_hosts.append(origin)
+
+    def _get(self, url, deadline=None):
+        """候选域名并行竞速+共享总时限12s;真实页面(>1500字含站内标记)才算活。
+        原串行 2轮x域名x20s + README串行探测,死域名时分钟级转圈。"""
         url = self._fix(url)
-        for attempt in range(2):
-            for h in self._hosts():
+        deadline = deadline or (time.time() + 12)
+        path = re.sub(r"^https?://[^/]+", "", url) if url.startswith("http") else url
+
+        def race(hosts):
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            hosts = list(dict.fromkeys([h for h in hosts if h]))
+            if not hosts or time.time() > deadline - 0.5:
+                return ""
+            def one(h):
                 try:
-                    target = re.sub(r"https?://[^/]+", h, url) if url.startswith("http") else h + url
-                    r = self.session.get(target, headers=self.headers, timeout=20, verify=False, proxies=self.session.proxies or None)
+                    r = requests.get(h + path, headers=self.headers,
+                                     timeout=max(0.5, min(7.0, deadline - time.time())), verify=False)
                     r.encoding = r.apparent_encoding or "utf-8"
-                    if r.status_code == 200 and r.text:
+                    t = r.text or ""
+                    if r.status_code == 200 and len(t) > 1500 and \
+                            any(k in t for k in ("bind_video_img", "/videos/", "/theme/", "/actress/")):
+                        return t, h
+                except Exception:
+                    pass
+                return "", h
+            ex = ThreadPoolExecutor(max_workers=min(8, len(hosts)))
+            try:
+                futs = [ex.submit(one, h) for h in hosts]
+                for f in as_completed(futs, timeout=max(0.5, deadline - time.time())):
+                    t, h = f.result()
+                    if t:
                         if h != self.host:
                             self._set_host(h)
-                        return r.text
-                except Exception:
-                    continue
-            if attempt == 0:
-                self._resolve_readme()
+                        return t
+            except Exception:
+                pass
+            finally:
+                ex.shutdown(wait=False, cancel_futures=True)
+            return ""
+
+        html = race([self.host])  # 当前域名先单试,失败再全竞速(少打无谓请求)
+        if html:
+            return html
+        if time.time() < deadline - 1:
+            html = race([h for h in self._hosts() if h != self.host])
+            if html:
+                return html
+        if time.time() < deadline - 3:
+            before = list(self.backup_hosts)
+            self._resolve_readme(deadline=min(deadline - 2, time.time() + 5))
+            new = [h for h in self.backup_hosts if h not in before]
+            if new:
+                html = race(new + self._hosts())
+                if html:
+                    return html
+        self._diag = "全部域名不可用/超时 " + ",".join(self._hosts())
         return ""
+
     def _fix(self, url):
         return urljoin(self.host + "/", (url or "").strip().replace("`", "").replace("\\/", "/"))
     def _aes_dec(self, data):
@@ -142,12 +180,12 @@ class Spider(Spider):
             return u
         b64 = base64.b64encode(u.encode()).decode()
         try:
-            proxy = self.getProxyUrl() + "&url=" + b64 + "&type=img"
+            proxy = self.getProxyUrl() + "&url=" + b64 + "&type=img&f=cover.jpg"
         except Exception:
             proxy = ""
         if proxy and proxy.startswith("http"):
             return proxy
-        return "localProxy?type=img&url=" + b64
+        return "localProxy?type=img&url=" + b64 + "&f=cover.jpg"
     def localProxy(self, param):
         if not param or str(param.get("type") or "") != "img":
             return [404, "text/plain", "", ""]
@@ -155,7 +193,7 @@ class Spider(Spider):
             u = base64.b64decode(str(param.get("url") or "")).decode("utf-8")
             if u in self._img_cache:
                 return [200, "image/jpeg", self._img_cache[u], ""]
-            r = self.session.get(u, headers={"User-Agent": self.headers.get("User-Agent", "Mozilla/5.0"), "Referer": self.host + "/"}, timeout=20, verify=False, proxies=self.session.proxies or None)
+            r = self.session.get(u, headers={"User-Agent": self.headers.get("User-Agent", "Mozilla/5.0"), "Referer": self.host + "/"}, timeout=10, verify=False, proxies=self.session.proxies or None)
             data = r.content or b""
             if not data:
                 return [404, "text/plain", "", ""]
@@ -263,7 +301,8 @@ class Spider(Spider):
             fl["theme$" + t] = [{"key": "sort", "name": "排序", "value": self.theme_sorts}]
         for t in self._filters_actress:
             fl["actress$" + t] = [{"key": "sort", "name": "排序", "value": [{"n": "近期最佳", "v": "hot"}, {"n": "今日更新", "v": "latest"}, {"n": "最多观看", "v": "watch"}, {"n": "最高收藏", "v": "favorite"}]}]
-        return {"class": self.categories, "list": self._list(self._get(self.host)), "filters": fl}
+        items = self._list(self._get(self.host))
+        return {"class": self.categories, "list": items or self._diag_card("首页失败"), "filters": fl}
     def homeVideoContent(self):
         return {"list": self._list(self._get(self.host + "/new"))}
     def categoryContent(self, tid, pg, filter, extend):
@@ -276,7 +315,7 @@ class Spider(Spider):
             st = sort if sort in ("hot", "update", "watch", "favorite") else "update"
             ht = self._get(self.host + "/theme/detail/%s/%s/" % (t, st))
             items = self._list(ht)
-            return {"page": pg, "pagecount": self._pagecount(ht, pg), "limit": len(items) or 24, "total": 0, "list": items}
+            return {"page": pg, "pagecount": self._pagecount(ht, pg), "limit": len(items) or 24, "total": 0, "list": items or (self._diag_card() if pg == 1 else [])}
         if tid.startswith("actress$"):
             aid = tid.split("$")[1]
             st = sort if sort in ("hot", "latest", "watch", "favorite") else "latest"
@@ -284,24 +323,24 @@ class Spider(Spider):
             items = self._list(ht)
             if "actress$" + aid not in self.filters:
                 self.filters["actress$" + aid] = [{"key": "sort", "name": "排序", "value": [{"n": "近期最佳", "v": "hot"}, {"n": "今日更新", "v": "latest"}, {"n": "最多观看", "v": "watch"}, {"n": "最高收藏", "v": "favorite"}]}]
-            return {"page": pg, "pagecount": self._pagecount(ht, pg), "limit": len(items) or 24, "total": 0, "list": items}
+            return {"page": pg, "pagecount": self._pagecount(ht, pg), "limit": len(items) or 24, "total": 0, "list": items or (self._diag_card() if pg == 1 else [])}
         if tid == "/theme":
             st = sort if sort in ("sort", "check_num", "count") else "sort"
             ht = self._get(self.host + "/theme/%s" % st)
             items = self._theme_list(ht)
-            return {"page": pg, "pagecount": pg, "limit": len(items) or 12, "total": len(items), "list": items}
+            return {"page": pg, "pagecount": pg, "limit": len(items) or 12, "total": len(items), "list": items or (self._diag_card() if pg == 1 else [])}
         if tid == "/actress/hot":
             st = sort if sort in ("hot", "count") else "hot"
             ht = self._get(self.host + "/actress/%s/" % st)
             items = self._actress_list(ht)
-            return {"page": pg, "pagecount": self._pagecount(ht, pg) or 1, "limit": len(items) or 24, "total": 0, "list": items}
+            return {"page": pg, "pagecount": self._pagecount(ht, pg) or 1, "limit": len(items) or 24, "total": 0, "list": items or (self._diag_card() if pg == 1 else [])}
         base = self.tids.get(tid, tid)
         if sort in ("hot", "update", "watch", "favorite"):
             base = re.sub(r"/(?:hot|update|watch|favorite)$", "/" + sort, base)
         url = self.host + base + (("/" + str(pg)) if pg > 1 else "/")
         ht = self._get(url)
         items = self._list(ht)
-        return {"page": pg, "pagecount": self._pagecount(ht, pg), "limit": len(items) or 24, "total": 0, "list": items}
+        return {"page": pg, "pagecount": self._pagecount(ht, pg), "limit": len(items) or 24, "total": 0, "list": items or (self._diag_card() if pg == 1 else [])}
     def detailContent(self, ids):
         out = []
         for vid in ids if isinstance(ids, list) else [ids]:
@@ -367,9 +406,10 @@ class Spider(Spider):
                 j = html.find("</section>", i)
                 if j > i:
                     html = html[i:j]
-            return {"list": self._list(html), "page": int(pg)}
+            items = self._list(html)
+            return {"list": items or self._diag_card("搜索无结果/失败"), "page": int(pg)}
         except Exception:
-            return {"list": [], "page": int(pg)}
+            return {"list": self._diag_card("搜索失败"), "page": int(pg)}
     def _m3u8(self, body):
         m = re.search(r'var\s+hlsUrl\s*=\s*["\']([^"\']+)', body)
         if m:
@@ -378,9 +418,10 @@ class Spider(Spider):
         if ms:
             return ms[0].replace("&amp;", "&")
         return ""
-    def _probe(self, url):
+    def _probe(self, url, deadline=None):
         try:
-            r = self.session.get(url, headers={**self.headers, "Range": "bytes=0-4096"}, timeout=20, verify=False, stream=True, proxies=self.session.proxies or None)
+            _to = 6 if deadline is None else max(0.5, min(6.0, deadline - time.time()))
+            r = self.session.get(url, headers={**self.headers, "Range": "bytes=0-4096"}, timeout=_to, verify=False, stream=True, proxies=self.session.proxies or None)
             data = next(r.iter_content(4096), b"")
             if r.ok and b"#EXTM3U" in data:
                 return r.url
@@ -392,21 +433,24 @@ class Spider(Spider):
     def playerContent(self, flag, id, vipFlags):
         last = ""
         hd = dict(self.headers)
+        deadline = time.time() + 13
         for h in self._hosts():
+            if time.time() > deadline - 1:
+                break
             try:
                 u = id if str(id).startswith("http") else h + str(id)
                 if str(u).endswith(".m3u8") or ".m3u8?" in str(u) or str(u).endswith(".mp4"):
-                    ok = self._probe(u)
+                    ok = self._probe(u, deadline)
                     if ok:
                         return {"parse": 0, "url": ok, "header": hd}
                     last = u
                     continue
                 for attempt in range(2):
-                    body = self._get(u)
+                    body = self._get(u, deadline)
                     url = self._m3u8(body)
                     if url:
                         url = url if url.startswith("http") else h + url
-                        ok = self._probe(url)
+                        ok = self._probe(url, deadline)
                         if ok:
                             return {"parse": 0, "url": ok, "header": hd}
                         last = url

@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 # 8x8x官网: https://www.7xb38c.com/
 
-import sys,re,json,base64
+import sys,re,json,base64,time
+from concurrent.futures import ThreadPoolExecutor,as_completed
 from urllib.parse import quote
 sys.path.append('..')
 try:
@@ -22,6 +23,8 @@ except ImportError:
 
 _H=[104,116,116,112,115,58,47,47,119,119,119,46,51,97,98,102,117,103,57,50,100,46,99,111,109]
 H=bytes(_H).decode()
+HOSTS=[H,"https://www.7xb38c.com"]  # 内置候选+官网域名并行竞速
+BDS=["/krnfg","/cou345w"]  # 已知 body path,先直试免 init 联网发现
 U="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 CATS={1:"大陆",2:"日韩",3:"欧美",4:"动漫",5:"三级"}
 TC=None
@@ -51,25 +54,49 @@ class Spider(_Base):
         self._s=cr.Session()
         self._s.headers.update({"User-Agent":U,"Accept-Language":"zh-CN,zh;q=0.9"})
         self._s.verify=False
-        # ★ 动态发现 body path
-        self._bd=_discover_body(self._s)
-        print(f"[8x8x] body path: {self._bd}")
+        self._bd=None;self._host=None;self._diag=""  # init 不联网,首次取页竞速
 
     def getName(self):return"8x8x"
     def isVideoFormat(self,u):return".m3u8"in u or".mp4"in u
     def manualVideoCheck(self):return False
 
-    def _get(self,url,timeout=15):
-        if not url.startswith("http"):url=H+self._bd+url
+    def _diag_card(self,what="列表失败"):
+        return[{"vod_id":"diag","vod_name":"8X8X 诊断","vod_pic":"","vod_remarks":(what+" "+getattr(self,"_diag",""))[:90]}]
+    def _get(self,url,timeout=10):
+        # 共享总时限 10s:候选域名 x 已知 body path 并行竞速,真实页面(>1500字非SPA壳)才算活
+        deadline=time.time()+timeout
+        if url.startswith("http"):cands=[(url,None,None)]
+        else:
+            hosts=[self._host]+[h for h in HOSTS if h!=self._host] if self._host else HOSTS
+            bds=[self._bd]+[b for b in BDS if b!=self._bd] if self._bd else BDS
+            cands=[(h+bd+url,h,bd) for h in hosts for bd in bds]
+        def one(c):
+            u,h,bd=c;left=max(1.0,deadline-time.time())
+            try:
+                kw={"timeout":left}
+                if _HAS_CFFI:kw["impersonate"]="chrome120"
+                import requests as _rq
+                sess=_rq.Session();sess.headers.update({"User-Agent":U})
+                r=sess.get(u,**kw)
+                if r.status_code==200 and len(r.text)>1500:return(r.text,h,bd)
+                return(None,h,f"{h} HTTP{r.status_code}/{len(r.text)}字")
+            except Exception as e:return(None,h,f"{h} {type(e).__name__}")
+        if self._host and self._bd and not url.startswith("http"):
+            t,_,_=one((self._host+self._bd+url,self._host,self._bd))
+            if t:return t
+        notes=[];ex=ThreadPoolExecutor(max_workers=len(cands))
         try:
-            kw={"timeout":timeout}
-            if _HAS_CFFI:kw["impersonate"]="chrome120"
-            r=self._s.get(url,**kw);r.raise_for_status()
-            if hasattr(r,'encoding'):r.encoding='utf-8'
-            return r.text
-        except Exception as e:
-            print(f"[8x8x]GET {url[:60]} -> {e}")
-            return""
+            futs=[ex.submit(one,c) for c in cands]
+            for f in as_completed(futs,timeout=max(1.0,deadline-time.time())):
+                t,h,bd=f.result()
+                if t:
+                    if h:self._host=h;self._bd=bd
+                    return t
+                notes.append(str(bd))
+        except Exception:notes.append("超时")
+        finally:ex.shutdown(wait=False,cancel_futures=True)
+        self._diag=" ".join(notes)[:120]
+        return""
 
     def _tags(self):
         global TC
@@ -100,24 +127,26 @@ class Spider(_Base):
 
     def homeVideoContent(self):
         h=self._get("/")
-        return{"list":self._cards(h)[:30]if h else[]}
+        v=self._cards(h)[:30]if h else[]
+        return{"list":v or self._diag_card("首页失败")}
 
     def categoryContent(self,tid,pg=1,filter=False,extend=None):
         try:
             pn=max(int(str(pg)),1)
             base=tid.rstrip("/")if tid.startswith("/tags/")else f"/category/{int(tid)}"
             h=self._get(f"{base}/page/{pn}/")
-            if not h:return{"list":[],"page":pg,"pagecount":1}
+            if not h:return{"list":self._diag_card() if pn==1 else[],"page":pn,"pagecount":pn}
             mp=re.search(r'data-max=(\d+)',h);pc=int(mp.group(1))if mp else pn
             v=self._cards(h)
+            if not v and pn==1:v=self._diag_card("解析空")
             return{"list":v,"page":pn,"pagecount":pc,"limit":len(v),"total":pc*len(v)if v else 0}
-        except Exception as e:print(f"[8x8x]cat:{e}");return{"list":[],"page":pg,"pagecount":1}
+        except Exception as e:self._diag=str(e)[:80];return{"list":self._diag_card(),"page":1,"pagecount":1}
 
     def detailContent(self,ids):
         vid=ids[0]
         if not vid.startswith("/vd/"):vid=f"/vd/{vid.strip('/')}/"
         h=self._get(vid)
-        if not h:return{"list":[]}
+        if not h:return{"list":[{"vod_id":ids[0],"vod_name":"8X8X 诊断","vod_pic":"","vod_content":getattr(self,"_diag",""),"vod_play_from":"诊断","vod_play_url":"提示$diag"}]}
         tm=re.search(r'<title>(.*?)</title>',h);title=tm.group(1).replace(" - 8x8x","")if tm else""
         pm=re.search(r'data-poster=([^\s>]+)',h);pic=pm.group(1).strip('"').strip("'")if pm else""
         mm=re.search(r'data-m3u8=([^\s>]+)',h)
@@ -134,21 +163,21 @@ class Spider(_Base):
         return{"list":[{"vod_id":ids[0],"vod_name":title,"vod_pic":pic,"type_name":"","vod_year":"","vod_area":"","vod_remarks":"","vod_actor":"","vod_director":"","vod_content":"","vod_play_from":"$$$".join(pf),"vod_play_url":"$$$".join(pu)}]}
 
     def playerContent(self,flag,id,vipFlags=None):
-        if id and".m3u8"in id:return{"url":id,"header":json.dumps({"User-Agent":U,"Referer":H+"/"})}
+        if id and".m3u8"in id:return{"url":id,"header":{"User-Agent":U,"Referer":(self._host or H)+"/"}}
         d=self.detailContent([id])
         if d and d.get("list"):
             urls=d["list"][0].get("vod_play_url","").split("$$$")
             if urls:
                 first=urls[0]
                 if"$"in first:first=first.split("$",1)[1]
-                return{"url":first,"header":json.dumps({"User-Agent":U,"Referer":H+"/"})}
+                return{"url":first,"header":{"User-Agent":U,"Referer":(self._host or H)+"/"}}
         return{"url":""}
 
     def searchContent(self,key,quick=False,pg=1):
         try:
             pn=max(int(str(pg)),1)
             url=f"{H}/api/search/video?keyword={quote(key)}&page={pn}"
-            kw={"timeout":15}
+            kw={"timeout":10}
             if _HAS_CFFI:kw["impersonate"]="chrome120"
             r=self._s.get(url,**kw);r.raise_for_status()
             data=r.json()
@@ -158,6 +187,6 @@ class Spider(_Base):
             for item in dl.get("list",[]):
                 videos.append({"vod_id":f"/vd/{item['id']}/","vod_name":item.get("title",""),"vod_pic":item.get("litpic",""),"vod_remarks":item.get("typename","")})
             return{"list":videos,"page":pn,"pagecount":dl.get("total_pages",pn),"limit":len(videos),"total":dl.get("total",0)}
-        except Exception as e:print(f"[8x8x]search:{e}");return{"list":[],"page":pg,"pagecount":1}
+        except Exception as e:self._diag=str(e)[:80];return{"list":self._diag_card("搜索失败"),"page":1,"pagecount":1}
 
-    def localProxy(self,param):pass
+    def localProxy(self,param):return[404,"text/plain",b""]

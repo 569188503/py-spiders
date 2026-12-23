@@ -16,6 +16,8 @@ import re
 import json
 import urllib.parse
 import requests
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from lxml import etree
 from base.spider import Spider
 
@@ -23,7 +25,9 @@ from base.spider import Spider
 class Spider(Spider):
     def __init__(self):
         self.name = "咕噜电影"
-        self.host = "https://www.guludyw.com"
+        self.hosts = ["https://www.guludyw.com", "https://guludyw.com"]
+        self.host = self.hosts[0]
+        self._dl = 0
         self.header = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
@@ -43,18 +47,78 @@ class Spider(Spider):
         return self.name
 
     def init(self, extend=''):
-        pass
+        # ext 可传活域名: "https://新域名" 或 {"host":"https://新域名"}
+        try:
+            h = ""
+            if isinstance(extend, str) and extend.strip().startswith("{"):
+                h = (json.loads(extend) or {}).get("host") or ""
+            elif isinstance(extend, str) and extend.startswith("http"):
+                h = extend
+            if h:
+                h = h.rstrip("/")
+                self.hosts = [h] + [x for x in self.hosts if x != h]
+                self.host = h
+                self.header['Referer'] = h
+        except Exception:
+            pass
+
+    # ---- 手机端体检: 共享总时限 + 诊断卡 + 域名竞速 ----
+    def _begin(self, budget=12, soft=False):
+        # 入口强制重置(上一调用的剩余预算不能截断本次); 内部 soft 不重置
+        if soft and getattr(self, "_dl", 0) > time.time():
+            return
+        self._dl = time.time() + budget
+    def _remain(self):
+        dl = getattr(self, "_dl", 0)
+        return max(0.0, dl - time.time()) if dl else 12.0
+    def _diag(self, msg, pg=1):
+        return {'list': [{'vod_id': 'diagnostic', 'vod_name': '⚠ 噜噜 暂无内容/加载失败',
+                'vod_pic': '', 'vod_remarks': msg}], 'page': pg, 'pagecount': 1, 'limit': 1, 'total': 1}
+    def _fetch_one(self, url):
+        try:
+            r = requests.get(url, headers=self.header,
+                             timeout=min(8, max(1, self._remain())), allow_redirects=True)
+            if r.status_code != 200:
+                return ''
+            r.encoding = 'utf-8'
+            return r.text if len(r.text) >= 500 else ''
+        except Exception:
+            return ''
+
 
     def _get(self, url, params=None, allow_redirects=True):
-        """发送GET请求"""
-        try:
-            r = requests.get(url, headers=self.header, params=params,
-                             timeout=20, allow_redirects=allow_redirects)
-            r.encoding = 'utf-8'
-            return r.text
-        except Exception as e:
-            print(f"请求异常: {e}")
+        """主域名优先; 失败/拦截小页时其余候选域名并行竞速同一路径, 真实页胜出并记住。"""
+        html = self._fetch_one(url)
+        if html:
+            return html
+        # 提取路径, 在候选域名上竞速
+        path = url
+        for h in self.hosts:
+            if url.startswith(h):
+                path = url[len(h):] or '/'
+                break
+        else:
             return ''
+        alts = [h for h in self.hosts if not url.startswith(h)]
+        if not alts or self._remain() < 1:
+            return ''
+        ex = ThreadPoolExecutor(max_workers=len(alts))
+        try:
+            futs = {ex.submit(self._fetch_one, h + path): h for h in alts}
+            for fut in as_completed(futs, timeout=max(1, self._remain())):
+                try:
+                    html = fut.result()
+                except Exception:
+                    html = ''
+                if html and 'vod-' in html:
+                    self.host = futs[fut]
+                    self.header['Referer'] = self.host
+                    return html
+        except Exception:
+            pass
+        finally:
+            ex.shutdown(wait=False)
+        return ''
 
     def _fix_url(self, url):
         """修复相对URL为绝对URL"""
@@ -152,7 +216,7 @@ class Spider(Spider):
             return {
                 "vod_id": vod_id,
                 "vod_name": vod_name,
-                "vod_pic": vod_pic,
+                "vod_pic": "" if str(vod_pic).startswith("data:") else vod_pic,
                 "vod_remarks": vod_remarks
             }
         except Exception as e:
@@ -297,6 +361,7 @@ class Spider(Spider):
         return result
 
     def homeVideoContent(self):
+        self._begin(12)
         """首页推荐列表"""
         videos = []
         try:
@@ -305,11 +370,12 @@ class Spider(Spider):
                 videos = self._parse_video_list(html)
         except Exception as e:
             print(f"首页获取异常: {e}")
-        return {"list": videos[:30]}
+        return {"list": videos[:30]} if videos else self._diag('首页无返回：域名/网络异常，稍后重试或检查 VPN')
 
     # ==================== 分类接口 ====================
 
     def categoryContent(self, tid, pg, filter, extend):
+        self._begin(12)
         """分类内容列表"""
         videos = []
         try:
@@ -338,16 +404,18 @@ class Spider(Spider):
             else:
                 total_pages = 1
 
+            if not videos and pg <= 1:
+                return self._diag('分类无返回：域名/网络异常，稍后重试或检查 VPN', pg)
             return {
                 'list': videos,
                 'page': pg,
-                'pagecount': total_pages,
+                'pagecount': total_pages if videos else pg,
                 'limit': len(videos),
                 'total': total_pages * len(videos) if videos else 0
             }
         except Exception as e:
             print(f"分类获取异常: {e}")
-            return {'list': [], 'page': 1, 'pagecount': 0, 'limit': 0, 'total': 0}
+            return self._diag('分类加载异常：%s' % type(e).__name__, 1)
 
     def _build_category_url(self, tid, pg, genre='', order='hits'):
         """构建分类URL"""
@@ -375,6 +443,7 @@ class Spider(Spider):
     # ==================== 详情接口 ====================
 
     def detailContent(self, ids):
+        self._begin(12)
         """获取视频详情"""
         try:
             vod_id = ids[0]
@@ -385,7 +454,7 @@ class Spider(Spider):
             
             html = self._get(detail_url)
             if not html:
-                return {'list': []}
+                return self._diag('详情无返回：域名/网络异常，稍后重试')
 
             root = etree.HTML(html)
 
@@ -535,7 +604,7 @@ class Spider(Spider):
             detail = {
                 "vod_id": vod_id,
                 "vod_name": vod_name,
-                "vod_pic": vod_pic,
+                "vod_pic": "" if str(vod_pic).startswith("data:") else vod_pic,
                 "vod_actor": vod_actor,
                 "vod_director": vod_director,
                 "vod_remarks": vod_remarks,
@@ -549,7 +618,7 @@ class Spider(Spider):
             return {'list': [detail]}
         except Exception as e:
             print(f"详情解析异常: {e}")
-            return {'list': []}
+            return self._diag('详情解析异常：%s' % type(e).__name__)
 
     def _build_detail_url(self, vod_id):
         """构建详情URL"""
@@ -580,6 +649,7 @@ class Spider(Spider):
             return ''
 
     def playerContent(self, flag, id, vipFlags):
+        self._begin(12)
         """解析播放地址"""
         try:
             play_url = id
@@ -590,10 +660,7 @@ class Spider(Spider):
                     "parse": 0,
                     "playUrl": "",
                     "url": play_url,
-                    "header": json.dumps({
-                        "User-Agent": self.header['User-Agent'],
-                        "Referer": self.host + '/'
-                    })
+                    "header": {"User-Agent": self.header['User-Agent'], "Referer": self.host + '/'}
                 }
 
             # 统一ID格式
@@ -633,10 +700,7 @@ class Spider(Spider):
                                 "parse": 0,
                                 "playUrl": "",
                                 "url": decoded_url,
-                                "header": json.dumps({
-                                    "User-Agent": self.header['User-Agent'],
-                                    "Referer": self.host + '/'
-                                })
+                                "header": {"User-Agent": self.header['User-Agent'], "Referer": self.host + '/'}
                             }
 
                     # 交给播放器嗅探
@@ -644,10 +708,7 @@ class Spider(Spider):
                         "parse": 1,
                         "playUrl": "",
                         "url": iframe_url,
-                        "header": json.dumps({
-                            "User-Agent": self.header['User-Agent'],
-                            "Referer": self.host + '/'
-                        })
+                        "header": {"User-Agent": self.header['User-Agent'], "Referer": self.host + '/'}
                     }
 
             # 直接匹配m3u8
@@ -657,10 +718,7 @@ class Spider(Spider):
                     "parse": 0,
                     "playUrl": "",
                     "url": m3u8_match.group(1),
-                    "header": json.dumps({
-                        "User-Agent": self.header['User-Agent'],
-                        "Referer": self.host + '/'
-                    })
+                    "header": {"User-Agent": self.header['User-Agent'], "Referer": self.host + '/'}
                 }
 
             # 直接匹配mp4
@@ -670,10 +728,7 @@ class Spider(Spider):
                     "parse": 0,
                     "playUrl": "",
                     "url": mp4_match.group(1),
-                    "header": json.dumps({
-                        "User-Agent": self.header['User-Agent'],
-                        "Referer": self.host + '/'
-                    })
+                    "header": {"User-Agent": self.header['User-Agent'], "Referer": self.host + '/'}
                 }
 
             # 交给播放器处理
@@ -681,7 +736,7 @@ class Spider(Spider):
                 "parse": 1,
                 "playUrl": "",
                 "url": play_url,
-                "header": json.dumps(self.header)
+                "header": dict(self.header)
             }
         except Exception as e:
             print(f"播放解析异常: {e}")
@@ -690,6 +745,7 @@ class Spider(Spider):
     # ==================== 搜索接口（修复版） ====================
 
     def searchContent(self, key, quick, pg='1'):
+        self._begin(12)
         """搜索 - 修复搜索结果显示问题"""
         videos = []
         try:
@@ -710,7 +766,7 @@ class Spider(Spider):
             
             if not html:
                 print("搜索页面获取失败")
-                return {'list': [], 'page': 1, 'pagecount': 0, 'limit': 0, 'total': 0}
+                return self._diag('搜索无返回：域名/网络异常，稍后重试', pg) if pg <= 1 else {'list': [], 'page': pg, 'pagecount': pg, 'limit': 0, 'total': 0}
 
             # 使用与首页/分类相同的解析逻辑
             videos = self._parse_search_result(html)
@@ -722,10 +778,12 @@ class Spider(Spider):
 
             print(f"搜索到 {len(videos)} 个结果，共 {total_pages} 页")
 
+            if not videos and pg <= 1:
+                return self._diag('未找到「%s」或搜索无返回：换词或稍后重试' % key, pg)
             return {
                 'list': videos,
                 'page': pg,
-                'pagecount': total_pages,
+                'pagecount': total_pages if videos else pg,
                 'limit': len(videos),
                 'total': len(videos) if pg >= total_pages else len(videos) * total_pages
             }
@@ -851,7 +909,7 @@ class Spider(Spider):
                     videos.append({
                         "vod_id": vod_id,
                         "vod_name": vod_name,
-                        "vod_pic": vod_pic,
+                        "vod_pic": "" if str(vod_pic).startswith("data:") else vod_pic,
                         "vod_remarks": vod_remarks
                     })
                 except Exception as e:
@@ -876,7 +934,18 @@ class Spider(Spider):
         pass
 
     def localProxy(self, params):
-        return None
+        # 封面代理别名: ?url=<图>&f=cover.jpg (直链封面正常时不走这里)
+        params = params or {}
+        url = urllib.parse.unquote(str(params.get('url') or params.get('pic') or ''))
+        if not url.startswith('http'):
+            return [404, 'text/plain', b'not used']
+        try:
+            r = requests.get(url, headers=self.header, timeout=8)
+            if r.status_code == 200 and r.content:
+                return [200, r.headers.get('Content-Type') or 'image/jpeg', r.content]
+        except Exception:
+            pass
+        return [502, 'text/plain', b'cover fetch failed']
 
     def destroy(self):
         pass

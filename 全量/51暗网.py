@@ -7,6 +7,7 @@ Author：drpy-writer
 """
 import base64
 import json
+import time
 import re
 import sys
 from html import unescape
@@ -63,11 +64,11 @@ class Spider(BaseSpider):
         except Exception:
             config = {}
         host = str(config.get('host') or config.get('siteUrl') or '').strip().rstrip('/')
+        self._diag = ""
         if host.startswith(('http://', 'https://')):
             self.host = host
             self._line_checked = True
-        else:
-            self._select_line()
+        # init 不联网:原发布页8s+逐线路6s串行;首次取页并行竞速选线
         return None
 
     def destroy(self):
@@ -97,12 +98,13 @@ class Spider(BaseSpider):
         except Exception:
             return text or ""
 
-    def _line_candidates(self):
+    def _line_candidates(self, deadline=None):
         candidates = [self.host, self.base_url]
         try:
-            response = self.session.get(
+            _left = 4.0 if deadline is None else max(0.5, min(4.0, deadline - time.time()))
+            response = requests.get(
                 self.site_url + "/", headers=self.headers,
-                timeout=8, allow_redirects=True,
+                timeout=_left, allow_redirects=True,
             )
             page = self._decode_publish_page(response.content.decode("utf-8", errors="replace"))
             # 发布页直接下发的固定线路，当前主要是 line4Target。
@@ -129,44 +131,85 @@ class Spider(BaseSpider):
                 result.append(item)
         return result
 
-    def _line_alive(self, host):
+    def _line_alive(self, host, deadline=None):
         try:
-            response = self.session.get(
+            _left = 5.0 if deadline is None else max(0.5, min(5.0, deadline - time.time()))
+            response = requests.get(
                 host + "/", headers=self.headers,
-                timeout=6, allow_redirects=True,
+                timeout=_left, allow_redirects=True,
             )
             text = response.content.decode("utf-8", errors="replace")
-            return response.status_code == 200 and bool(
+            ok = response.status_code == 200 and bool(
                 re.search(r'/archives/\d+/', text) and "post-card-title" in text
             )
+            if ok:
+                self._home_cache = (host, text)  # 选线已抓首页,home 直接复用免二次请求
+            return ok
         except Exception:
             return False
 
-    def _select_line(self, force=False):
+    def _diag_card(self, what="列表失败"):
+        return [{"vod_id": "diag", "vod_name": "51暗网 诊断", "vod_pic": "",
+                 "vod_remarks": (what + " " + getattr(self, "_diag", ""))[:90]}]
+
+    def _select_line(self, force=False, deadline=None):
+        """候选线路并行竞速,真实列表(/archives/+post-card-title)才算活;共用总时限。"""
         if self._selecting_line or (self._line_checked and not force):
             return self.host
+        deadline = deadline or (time.time() + 8)
         self._selecting_line = True
         try:
-            for candidate in self._line_candidates():
-                if self._line_alive(candidate):
-                    self.host = candidate
-                    self._line_checked = True
-                    return self.host
-            self.host = self.base_url
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            # 已知线路先竞速(不等发布页);全挂才读发布页找新线路再竞速
+            known = list(dict.fromkeys([self.host, self.base_url,
+                "https://adjust.gtrazibvz.com", "https://burden.gtrazibvz.com",
+                "https://borrow.gtrazibvz.com", "https://bite.gtrazibvz.com"]))
+            if self._line_alive(self.host, deadline):
+                self._line_checked = True
+                return self.host
+            known = [c for c in known if c != self.host]
+            cands = known
+            for rnd in range(2):
+                if rnd == 1:
+                    if time.time() > deadline - 1.5:
+                        break
+                    cands = [c for c in self._line_candidates(deadline) if c not in known]
+                    if not cands:
+                        break
+                ex = ThreadPoolExecutor(max_workers=min(8, len(cands) or 1))
+                try:
+                    futs = {ex.submit(self._line_alive, c, deadline): c for c in cands}
+                    for f in as_completed(futs, timeout=max(0.5, deadline - time.time())):
+                        if f.result():
+                            self.host = futs[f]
+                            self._line_checked = True
+                            return self.host
+                except Exception:
+                    pass
+                finally:
+                    ex.shutdown(wait=False, cancel_futures=True)
+            self._diag = "全部线路不可用/超时 " + ",".join(cands)
             self._line_checked = True
             return self.host
         finally:
             self._selecting_line = False
 
     def _get(self, url, headers=None):
+        # 选线+取页+换线重试共用 12s 总时限(原 8+6xN+15+15 叠乘)
+        deadline = time.time() + 12
         h = headers or self.headers
         original_host = self.host
         try:
             if not self._line_checked and not self._selecting_line:
-                self._select_line()
+                self._select_line(deadline=min(deadline, time.time() + 7))
+                _hc = getattr(self, "_home_cache", None)
+                if _hc and _hc[0] == self.host and str(url).rstrip("/") == self.host.rstrip("/"):
+                    self._home_cache = None
+                    return _hc[1]
                 if str(url).startswith(original_host):
                     url = self.host + str(url)[len(original_host):]
-            resp = self.session.get(url, headers=h, timeout=self.timeout, allow_redirects=True)
+                    original_host = self.host
+            resp = self.session.get(url, headers=h, timeout=max(0.5, deadline - time.time()), allow_redirects=True)
             if resp.status_code != 200:
                 raise RuntimeError("HTTP %s" % resp.status_code)
             raw = resp.content
@@ -183,14 +226,14 @@ class Spider(BaseSpider):
         except Exception as e:
             # 当前线路失效时重新选线，并使用相同路径重试一次。
             try:
-                if not self._selecting_line and str(url).startswith(original_host):
+                if not self._selecting_line and str(url).startswith(original_host) and time.time() < deadline - 1:
                     path = str(url)[len(original_host):]
                     self._line_checked = False
-                    self._select_line(force=True)
-                    if self.host != original_host:
+                    self._select_line(force=True, deadline=min(deadline, time.time() + 6))
+                    if self.host != original_host and time.time() < deadline - 0.5:
                         response = self.session.get(
                             self.host + path, headers=h,
-                            timeout=self.timeout, allow_redirects=True,
+                            timeout=max(0.5, deadline - time.time()), allow_redirects=True,
                         )
                         if response.status_code == 200:
                             return response.content.decode("utf-8", errors="replace")
@@ -205,7 +248,7 @@ class Spider(BaseSpider):
         real = urljoin(self.host + "/", unescape(str(url)).replace("\\/", "/"))
         try:
             encoded = base64.urlsafe_b64encode(real.encode("utf-8")).decode("ascii")
-            return "%s&url=%s&type=img" % (self.getProxyUrl(), encoded)
+            return "%s&url=%s&type=img&f=cover.jpg" % (self.getProxyUrl(), encoded)
         except Exception:
             return real
 
@@ -341,7 +384,7 @@ class Spider(BaseSpider):
             videos = self._extract_articles(self._get(self.host + "/"))
         except Exception:
             pass
-        return {"class": classes, "filters": {}, "list": videos}
+        return {"class": classes, "filters": {}, "list": videos or self._diag_card("首页失败")}
 
     def homeVideoContent(self):
         try:
@@ -362,10 +405,14 @@ class Spider(BaseSpider):
                 url = f"{self.host}/category/{slug}/{pg}/"
             html = self._get(url)
             result["list"] = self._extract_articles(html)
+            if not result["list"] and pg == 1:
+                result["list"] = self._diag_card("列表失败/解析空")
             result["pagecount"] = self._parse_pagecount(html)
             result["total"] = result["pagecount"] * self.page_size
         except Exception as e:
-            print(f"分类失败: {e}")
+            self._diag = str(e)[:80]
+            if pg == 1:
+                result["list"] = self._diag_card()
         return result
 
     def detailContent(self, ids):
@@ -380,7 +427,9 @@ class Spider(BaseSpider):
                 url = vod_id
             html = self._get(url)
             if not html:
-                return result
+                return {"list": [{"vod_id": vod_id, "vod_name": "51暗网 诊断", "vod_pic": "",
+                                  "vod_content": getattr(self, "_diag", ""), "vod_play_from": "诊断",
+                                  "vod_play_url": "提示$diag"}]}
 
             # 标题
             title_m = re.search(r"<h1[^>]*class=\"[^\"]*post-title[^\"]*\"[^>]*>(.*?)</h1>", html, re.DOTALL)
@@ -445,10 +494,14 @@ class Spider(BaseSpider):
                 url = f"{self.host}/search/{quote(str(key), safe='')}/{pg}/"
             html = self._get(url)
             result["list"] = self._extract_articles(html)
+            if not result["list"] and pg == 1:
+                result["list"] = self._diag_card("搜索无结果/失败")
             result["pagecount"] = self._parse_pagecount(html)
             result["total"] = result["pagecount"] * self.page_size
         except Exception as e:
-            print(f"搜索失败: {e}")
+            self._diag = str(e)[:80]
+            if pg == 1:
+                result["list"] = self._diag_card("搜索失败")
         return result
 
     def _decrypt_image(self, data):
@@ -498,7 +551,7 @@ class Spider(BaseSpider):
                 url = encoded
             headers = dict(self.headers)
             headers["Referer"] = self.host + "/"
-            response = self.session.get(url, headers=headers, timeout=self.timeout, allow_redirects=True)
+            response = self.session.get(url, headers=headers, timeout=10, allow_redirects=True)
             if response.status_code != 200:
                 return [response.status_code, "text/plain", b""]
             content = self._decrypt_image(response.content)

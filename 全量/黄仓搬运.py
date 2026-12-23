@@ -13,7 +13,7 @@ import gzip
 import urllib.parse
 import urllib.request
 import urllib.error
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 
 sys.path.append("../../")
 try:
@@ -26,6 +26,10 @@ class Spider(Spider):
     # 仅硬编码导航站地址，黄色仓库域名全部动态获取
     NAV_URL = "https://x99dh.cc/"
     SITE_NAME = "黄色仓库"
+    # 导航站移动端打不开时的保底候选（探活须命中真实列表标记才胜出，错域名不会误选）
+    FALLBACK_HOSTS = ["https://www.hsck.sbs", "https://hsck3.cctv38.com",
+                      "https://hsck123.com", "https://www.hsck123.com"]
+    BUDGET = 11.0
 
     def __init__(self):
         self.header = {
@@ -42,6 +46,7 @@ class Spider(Spider):
             "Referer": "https://www.hsck.sbs/"
         }
         self.candidate_hosts = []
+        self._diag = ""
         self._cached_host = None
         self._cache_time = 0
         self._cache_ttl = 1800
@@ -59,9 +64,9 @@ class Spider(Spider):
         return "黄色仓库"
 
     def init(self, extend=""):
-        self.candidate_hosts = self._fetch_hosts_from_nav()
-        # 预热缓存：在 init 阶段完成探活，避免首次内容请求时等待
-        self._get_host()
+        # init 轻量零网络：域名发现推迟到首次内容请求并共用其总时限，
+        # 原先 init 里导航站(8s)+探活最坏十几秒，壳打开源就转圈
+        pass
 
     def isVideoFormat(self, url):
         return ".m3u8" in url or ".mp4" in url
@@ -69,13 +74,13 @@ class Spider(Spider):
     def manualVideoCheck(self):
         pass
 
-    def _fetch_hosts_from_nav(self):
+    def _fetch_hosts_from_nav(self, timeout=4):
         """从 x99dh.cc 动态获取黄色仓库的所有候选域名"""
         try:
             saved_referer = self.header.get("Referer", "")
             self.header["Referer"] = ""
             try:
-                html = self.fetch(self.NAV_URL, timeout=8)
+                html = self.fetch(self.NAV_URL, timeout=timeout)
             except urllib.error.HTTPError as e:
                 html = e.read().decode("utf-8", errors="ignore")
             finally:
@@ -106,47 +111,68 @@ class Spider(Spider):
         except Exception:
             return []
 
-    def _get_host(self):
+    def _get_host(self, deadline=None):
+        if deadline is None:
+            deadline = time.time() + self.BUDGET
         now = time.time()
-        # 缓存未过期，直接信任返回，不再发请求验证
         if self._cached_host and (now - self._cache_time) < self._cache_ttl:
             return self._cached_host
-
-        # 缓存过期或无缓存，重新从导航站获取域名
+        # 导航站发现（限时）+ 保底候选一起并行竞速，导航站挂了也不死
         if not self.candidate_hosts or (now - self._cache_time) >= self._cache_ttl:
-            self.candidate_hosts = self._fetch_hosts_from_nav()
-
-        if not self.candidate_hosts:
-            self._cached_host = "https://www.hsck.sbs"
-            self._cache_time = now
-            return self._cached_host
-
+            left = deadline - time.time()
+            if left > 2:
+                found = self._fetch_hosts_from_nav(timeout=min(4.0, left - 1))
+                if found:
+                    self.candidate_hosts = found
+        cands = list(self.candidate_hosts)
+        for h in self.FALLBACK_HOSTS:
+            if h not in cands:
+                cands.append(h)
+        left = deadline - time.time()
+        if left <= 0.5:
+            return self._cached_host or self.FALLBACK_HOSTS[0]
         def test_host(host):
             try:
-                # 用真实业务URL验证，不只是首页
                 test_url = host + "/index.php/vod/type/id/2/page/1.html"
-                html = self.fetch(test_url, timeout=4)
+                html = self.fetch(test_url, timeout=min(4.0, max(0.5, deadline - time.time())))
                 if "stui-vodlist__box" in html or ("href" in html and "vodlist" in html):
                     return host
-            except Exception as e:
+            except Exception:
                 pass
             return None
-
-        with ThreadPoolExecutor(max_workers=len(self.candidate_hosts)) as executor:
-            futures = {executor.submit(test_host, h): h for h in self.candidate_hosts}
-            for future in as_completed(futures):
-                result = future.result()
-                if result:
-                    self._cached_host = result
-                    self._cache_time = now
-                    for f in futures:
-                        f.cancel()
-                    return result
-
-        # 全部失败，使用保底
-        self._cached_host = "https://www.hsck.sbs"
-        self._cache_time = now
+        ex = ThreadPoolExecutor(max_workers=len(cands))
+        try:
+            pending = {ex.submit(test_host, h) for h in cands}
+            while pending:
+                left = deadline - time.time()
+                if left <= 0:
+                    break
+                done, pending = wait(pending, timeout=left, return_when=FIRST_COMPLETED)
+                if not done:
+                    break
+                for f in done:
+                    try:
+                        result = f.result()
+                    except Exception:
+                        result = None
+                    if result:
+                        self._cached_host = result
+                        self._cache_time = time.time()
+                        return result
+        finally:
+            try:
+                ex.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                ex.shutdown(wait=False)
+        self._diag = "候选域名全不通(%d个)" % len(cands)
+        # 全失败不锁死保底域名 30 分钟：只短缓存，下次请求重新发现
+        self._cached_host = self.FALLBACK_HOSTS[0]
+        self._cache_time = time.time() - self._cache_ttl + 60
         return self._cached_host
+
+    def _diag_card(self, what):
+        return [{"vod_id": "diag", "vod_name": "黄仓搬运 诊断", "vod_pic": "",
+                 "vod_remarks": (what + " " + self._diag)[:90]}]
 
     def fetch(self, url, timeout=10):
         req = urllib.request.Request(url, headers=self.header, method="GET")
@@ -163,7 +189,8 @@ class Spider(Spider):
         return data.decode("utf-8", errors="ignore")
 
     def homeContent(self, filter):
-        host = self._get_host()
+        deadline = time.time() + self.BUDGET
+        host = self._get_host(deadline)
         classes = [
             {"type_id": "type_2", "type_name": "中字"},
             {"type_id": "type_5", "type_name": "日韩"},
@@ -179,24 +206,30 @@ class Spider(Spider):
         }
         url = host + "/index.php/vod/type/id/2/page/1.html"
         try:
-            html = self.fetch(url)
+            html = self.fetch(url, timeout=max(0.5, deadline - time.time()))
             videos = self._parse_list(html)
         except Exception as e:
             videos = []
+            self._diag = type(e).__name__
+        if not videos:
+            videos = self._diag_card("首页列表失败")
         return {"class": classes, "filters": filters, "list": videos}
 
     def homeVideoContent(self):
-        host = self._get_host()
+        deadline = time.time() + self.BUDGET
+        host = self._get_host(deadline)
         url = host + "/index.php/vod/type/id/2/page/1.html"
         try:
-            html = self.fetch(url)
+            html = self.fetch(url, timeout=max(0.5, deadline - time.time()))
             videos = self._parse_list(html)
-        except:
+        except Exception as e:
             videos = []
-        return {"list": videos}
+            self._diag = type(e).__name__
+        return {"list": videos or self._diag_card("首页列表失败")}
 
     def categoryContent(self, tid, pg, filter, extend):
-        host = self._get_host()
+        deadline = time.time() + self.BUDGET
+        host = self._get_host(deadline)
         videos, pagecount = [], 1
         if tid.startswith("type_"):
             cid = tid.replace("type_", "")
@@ -208,18 +241,29 @@ class Spider(Spider):
             keyword = extend.get("custom", "春药") if extend else "春药"
             url = host + f"/index.php/vod/search/page/{pg}/wd/{urllib.parse.quote(keyword)}.html"
         else:
-            return {"list": [], "page": 1, "pagecount": 1, "limit": 36, "total": 0}
+            return {"list": self._diag_card("未知分类"), "page": 1, "pagecount": 1, "limit": 36, "total": 1}
         try:
-            html = self.fetch(url)
+            html = self.fetch(url, timeout=max(0.5, deadline - time.time()))
             videos = self._parse_list(html)
             pagecount = self._get_pagecount(html)
         except Exception as e:
             videos = []
+            self._diag = type(e).__name__
+        if not videos:
+            if int(pg or 1) > 1:
+                return {"list": [], "page": int(pg), "pagecount": int(pg), "limit": 36, "total": (int(pg) - 1) * 36}
+            return {"list": self._diag_card("列表失败/无内容"), "page": 1,
+                    "pagecount": 1, "limit": 36, "total": 1}
         return {"list": videos, "page": int(pg), "pagecount": pagecount, "limit": 36, "total": pagecount * 36}
 
     def detailContent(self, ids):
-        host = self._get_host()
+        deadline = time.time() + self.BUDGET
+        host = self._get_host(deadline)
         vid = ids[0]
+        if str(vid) == "diag":
+            return {"list": [{"vod_id": "diag", "vod_name": "黄仓搬运 诊断",
+                              "vod_pic": "", "vod_content": self._diag or "域名/列表请求失败，稍后重试或挂VPN再试",
+                              "vod_play_from": "说明", "vod_play_url": "诊断$diag"}]}
         list_title = ""
         list_remark = ""
         list_pic = ""
@@ -241,9 +285,10 @@ class Spider(Spider):
             url = host + "/" + vid.lstrip("/")
 
         try:
-            html = self.fetch(url)
-        except:
+            html = self.fetch(url, timeout=max(0.5, deadline - time.time()))
+        except Exception as e:
             html = ""
+            self._diag = type(e).__name__
 
         title = list_title
         if not title:
@@ -285,41 +330,66 @@ class Spider(Spider):
             "vod_id": vid,
             "vod_name": title,
             "vod_pic": pic,
-            "vod_remarks": "",
             "vod_content": desc,
             "vod_play_from": "黄色仓库",
-            "vod_play_url": f"黄色仓库${play_url}" if play_url else ""
+            "vod_play_url": f"黄色仓库${play_url}" if play_url else "暂无播放地址$diag",
+            "vod_remarks": "" if play_url else "未解析到播放地址 " + self._diag
         }
+        if not vod["vod_name"]:
+            vod["vod_name"] = "黄仓搬运 诊断"
         return {"list": [vod]}
 
     def playerContent(self, flag, id, vipFlags):
+        if str(id) == "diag" or not id:
+            return {"parse": 0, "url": "", "msg": "未解析到播放地址 " + self._diag}
         return {"parse": 0, "url": id, "header": self.header}
 
     def searchContent(self, key, quick, pg="1"):
-        host = self._get_host()
-        all_videos = []
+        deadline = time.time() + self.BUDGET
+        host = self._get_host(deadline)
+        all_videos, seen = [], set()
         keyword = key
-
         def fetch_page(page):
             try:
                 url = host + f"/index.php/vod/search/page/{page}/wd/{urllib.parse.quote(keyword)}.html"
-                html = self.fetch(url, timeout=8)
+                html = self.fetch(url, timeout=max(0.5, deadline - time.time()))
                 return self._parse_list(html)
-            except:
+            except Exception:
                 return []
-
-        with ThreadPoolExecutor(max_workers=5) as executor:
-            futures = {executor.submit(fetch_page, p): p for p in range(1, 11)}
-            for future in as_completed(futures):
-                all_videos.extend(future.result())
-                time.sleep(0.1)
+        ex = ThreadPoolExecutor(max_workers=5)
+        try:
+            pending = {ex.submit(fetch_page, p) for p in range(1, 6)}
+            while pending and len(all_videos) < 120:
+                left = deadline - time.time()
+                if left <= 0:
+                    break
+                done, pending = wait(pending, timeout=left, return_when=FIRST_COMPLETED)
+                if not done:
+                    break
+                for f in done:
+                    try:
+                        for v in f.result():
+                            if v["vod_id"] not in seen:
+                                seen.add(v["vod_id"])
+                                all_videos.append(v)
+                    except Exception:
+                        pass
+        finally:
+            try:
+                ex.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                ex.shutdown(wait=False)
+        all_videos = all_videos[:120]
+        if not all_videos:
+            return {"list": self._diag_card("搜索无结果/失败"), "page": 1,
+                    "pagecount": 1, "limit": 1, "total": 1}
         return {"list": all_videos, "page": 1, "pagecount": 1, "limit": len(all_videos), "total": len(all_videos)}
 
     def searchContentPage(self, key, quick, pg="1"):
         return self.searchContent(key, quick, pg)
 
     def localProxy(self, param):
-        return [200, "video/MP2T", "", ""]
+        return [404, "text/plain", b""]
 
     def _parse_list(self, html):
         videos = []

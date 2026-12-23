@@ -5,6 +5,7 @@ import sys
 import base64
 import urllib.parse
 import random
+import time
 from requests import Session, adapters
 from urllib3.util.retry import Retry
 import urllib3
@@ -16,16 +17,20 @@ sys.path.append('..')
 from base.spider import Spider as BaseSpider
 
 class Spider(BaseSpider):
+    HOSTS = ["https://igtcqqindd4.icu/jbapi/", "https://smmm.bahfn.cn/jbapi/"]
+
     def init(self, extend=""):
-        self.host = "https://igtcqqindd4.icu/jbapi/"
+        self.host = self.HOSTS[0]
+        self._diag = ""
+        self._deadline = 0
         self.token = ""
         self.anime_cats = []
         self.movie_cats = []
         self.last_tiktok_pool = set()
         
         self.session = Session()
-        retry = Retry(total=3, backoff_factor=0.5, status_forcelist=[429, 500, 502, 503, 504])
-        adapter = adapters.HTTPAdapter(max_retries=retry, pool_connections=20, pool_maxsize=50)
+        # 去掉 urllib3 Retry(total=3):与 api 超时/401重试叠乘;重试由总时限统一管
+        adapter = adapters.HTTPAdapter(max_retries=0, pool_connections=20, pool_maxsize=50)
         self.session.mount("http://", adapter)
         self.session.mount("https://", adapter)
         
@@ -34,7 +39,21 @@ class Spider(BaseSpider):
             "Referer": "https://igtcqqindd4.icu/",
             "Origin": "https://igtcqqindd4.icu"
         }
-        self.ensure_token()
+        # init 不联网登录(原 ensure_token 在 init);首次 api 时双域名竞速拿 token
+
+    def _diag_card(self, what="列表失败"):
+        return [{'vod_id': 'diag', 'vod_name': 'R星精选 诊断', 'vod_pic': '',
+                 'vod_remarks': (what + ' ' + getattr(self, '_diag', ''))[:90]}]
+
+    def _begin(self, budget=13):
+        if not getattr(self, '_deadline', 0) or time.time() > self._deadline:
+            self._deadline = time.time() + budget
+            return True
+        return False
+
+    def _left(self, cap=8.0):
+        dl = getattr(self, '_deadline', 0) or (time.time() + 13)
+        return max(0.5, min(cap, dl - time.time()))
 
     def getName(self):
         return "R星精选"
@@ -62,51 +81,102 @@ class Spider(BaseSpider):
     def ensure_token(self, force=False):
         if not force and self.token:
             return True
+        self._begin()
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        hosts = [self.host] + [h for h in self.HOSTS if h != self.host]
+
+        def one(h):
+            try:
+                hd = dict(self.headers)
+                origin = h.split('/jbapi/')[0]
+                hd['Referer'] = origin + '/'
+                hd['Origin'] = origin
+                import requests as _rq
+                res = _rq.get(h + "user/autoUser/null/td/null", headers=hd,
+                              timeout=self._left(5), verify=False).json()
+                if res.get('enc') is True and isinstance(res.get('data'), str):
+                    data = self.decode_api_data(res['data'])
+                else:
+                    data = res.get('data', {})
+                tok = data.get('token', '') if isinstance(data, dict) else ''
+                return (tok, h) if tok else ("", h)
+            except Exception:
+                return "", h
+
+        ex = ThreadPoolExecutor(max_workers=len(hosts))
         try:
-            res = self.session.get(self.host + "user/autoUser/null/td/null", headers=self.headers, timeout=5, verify=False).json()
-            if res.get('enc') is True and isinstance(res.get('data'), str):
-                data = self.decode_api_data(res['data'])
-            else:
-                data = res.get('data', {})
-            self.token = data.get('token', '')
-            return bool(self.token)
-        except:
-            return False
+            futs = [ex.submit(one, h) for h in hosts]
+            for f in as_completed(futs, timeout=self._left(6)):
+                tok, h = f.result()
+                if tok:
+                    self.token = tok
+                    if h != self.host:
+                        self.host = h
+                        origin = h.split('/jbapi/')[0]
+                        self.headers['Referer'] = origin + '/'
+                        self.headers['Origin'] = origin
+                    return True
+        except Exception:
+            pass
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
+        self._diag = "token获取失败 hosts=" + ",".join(hosts)
+        return False
 
     def api_req(self, path, data=None, retry=False):
-        self.ensure_token()
-        url = self.host + path
-        h = self.headers.copy()
-        if self.token:
-            h['token'] = self.token
-            
-        try:
-            if data is not None:
-                res = self.session.post(url, json=data, headers=h, timeout=10, verify=False).json()
-            else:
-                res = self.session.get(url, headers=h, timeout=10, verify=False).json()
-            
-            if res.get('code') == 401 and not retry:
-                self.ensure_token(force=True)
-                return self.api_req(path, data, retry=True)
-                
-            if res.get('enc') is True and isinstance(res.get('data'), str):
-                return self.decode_api_data(res['data'])
-                
-            return res.get('data', res)
-        except Exception:
+        """共享总时限:入口 _begin(13s),token/请求/401重登/换域名全在预算内。"""
+        self._begin()
+        if not self.ensure_token():
             return {}
+        for attempt in range(2):
+            if self._left() <= 0.5:
+                break
+            url = self.host + path
+            h = self.headers.copy()
+            if self.token:
+                h['token'] = self.token
+            try:
+                if data is not None:
+                    res = self.session.post(url, json=data, headers=h, timeout=self._left(8), verify=False).json()
+                else:
+                    res = self.session.get(url, headers=h, timeout=self._left(8), verify=False).json()
+                if res.get('code') == 401 and not retry:
+                    self.token = ""
+                    if self.ensure_token(force=True):
+                        return self.api_req(path, data, retry=True)
+                    return {}
+                if res.get('enc') is True and isinstance(res.get('data'), str):
+                    return self.decode_api_data(res['data'])
+                return res.get('data', res)
+            except Exception as e:
+                self._diag = type(e).__name__ + " host=" + self.host
+                # 换另一 jbapi 域名重试一次(预算内),token 重新竞速
+                other = [x for x in self.HOSTS if x != self.host]
+                if attempt == 0 and other and self._left() > 2:
+                    self.host = other[0]
+                    self.token = ""
+                    if not self.ensure_token(force=True):
+                        break
+                    continue
+                break
+        return {}
 
     def get_proxy_url(self, action, url):
         if not url: return ''
         if not url.startswith('http'):
             url = urllib.parse.urljoin("https://igtcqqindd4.icu/", url)
         encoded_url = base64.b64encode(url.encode('utf-8')).decode('utf-8')
-        ext = "&ext=.txt" if action == 'text' else ("&ext=.jpg" if action == 'image' else "")
-        try: return self.getProxyUrl() + f"&action={action}&url={encoded_url}{ext}"
-        except: return url
+        ext = "&ext=.txt" if action == 'text' else ("&ext=.jpg&f=cover.jpg" if action == 'image' else "")
+        try:
+            base = self.getProxyUrl()
+            if not base or not str(base).startswith('http'):
+                return url
+            return base + f"&action={action}&url={encoded_url}{ext}"
+        except Exception:
+            return url
 
     def homeContent(self, filter):
+        self._begin()
         classes = [
             {"type_name": "视频", "type_id": "movie"},
             {"type_name": "漫画", "type_id": "manhua"},
@@ -119,45 +189,50 @@ class Spider(BaseSpider):
         
         filters = {"movie": [], "manhua": [], "book": [], "ysm": [], "anime": [], "tiktok": [], "live": []}
         
+        # 四个分类接口并行(原串行4次,home实测6s);token 先竞速拿到
+        self.ensure_token()
+        from concurrent.futures import ThreadPoolExecutor
+        _paths = ['movie/fenglei', 'manhua/fenglei', 'book/fenglei/1', 'movie/fenglei_dm/hjm.ojbk']
+        _res = {}
         try:
-            m_data = self.api_req('movie/fenglei')
-            vals = []
-            if isinstance(m_data, list):
-                for i in m_data:
-                    if i.get('name') != '全部':
-                        vals.append({"n": i['name'], "v": str(i['id'])})
-            if vals:
-                filters["movie"].append({"key": "tid", "name": "分类", "value": vals})
-        except: pass
-
-        try:
-            mh_data = self.api_req('manhua/fenglei')
-            if isinstance(mh_data, list):
-                vals = []
-                for i in mh_data:
-                    if i.get('name') == '推荐': vals.insert(0, {"n": i['name'], "v": str(i['id'])})
-                    elif i.get('name') != '全部': vals.append({"n": i['name'], "v": str(i['id'])})
-                filters["manhua"].append({"key": "tid", "name": "分类", "value": vals})
-        except: pass
-        
-        try:
-            b_data = self.api_req('book/fenglei/1')
-            if isinstance(b_data, list):
-                vals = [{"n": "全部", "v": ""}]
-                for i in b_data: vals.append({"n": i['name'], "v": str(i['id'])})
-                filters["book"].append({"key": "tid", "name": "分类", "value": vals})
-        except: pass
-
-        try:
-            dm_data = self.api_req('movie/fenglei_dm/hjm.ojbk')
-            vals = []
-            if isinstance(dm_data, list):
-                for i in dm_data:
-                    if i.get('name') != '全部':
-                        vals.append({"n": i['name'], "v": str(i['id'])})
-            if vals:
-                filters["anime"].append({"key": "tid", "name": "分类", "value": vals})
-        except: pass
+            with ThreadPoolExecutor(max_workers=4) as _ex:
+                _futs = {_ex.submit(self.api_req, p): p for p in _paths}
+                for _f, _p in _futs.items():
+                    try:
+                        _res[_p] = _f.result(timeout=self._left(10))
+                    except Exception:
+                        _res[_p] = []
+        except Exception:
+            pass
+        m_data = _res.get('movie/fenglei', [])
+        vals = []
+        if isinstance(m_data, list):
+            for i in m_data:
+                if i.get('name') != '全部':
+                    vals.append({"n": i['name'], "v": str(i['id'])})
+        if vals:
+            filters["movie"].append({"key": "tid", "name": "分类", "value": vals})
+        mh_data = _res.get('manhua/fenglei', [])
+        vals = []
+        if isinstance(mh_data, list):
+            for i in mh_data:
+                if i.get('name') == '推荐': vals.insert(0, {"n": i['name'], "v": str(i['id'])})
+                elif i.get('name') != '全部': vals.append({"n": i['name'], "v": str(i['id'])})
+        if vals:
+            filters["manhua"].append({"key": "tid", "name": "分类", "value": vals})
+        b_data = _res.get('book/fenglei/1', [])
+        if isinstance(b_data, list) and b_data:
+            vals = [{"n": "全部", "v": ""}]
+            for i in b_data: vals.append({"n": i['name'], "v": str(i['id'])})
+            filters["book"].append({"key": "tid", "name": "分类", "value": vals})
+        dm_data = _res.get('movie/fenglei_dm/hjm.ojbk', [])
+        vals = []
+        if isinstance(dm_data, list):
+            for i in dm_data:
+                if i.get('name') != '全部':
+                    vals.append({"n": i['name'], "v": str(i['id'])})
+        if vals:
+            filters["anime"].append({"key": "tid", "name": "分类", "value": vals})
 
         filters["live"].append({
             "key": "tid",
@@ -178,6 +253,7 @@ class Spider(BaseSpider):
         return self.categoryContent("movie", "1", None, {})
 
     def categoryContent(self, tid, pg, filter, extend):
+        self._begin()
         videos = []
         pg_int = int(pg) if pg else 1
         if isinstance(extend, dict): sub_id = extend.get("tid", "")
@@ -200,7 +276,7 @@ class Spider(BaseSpider):
                     m3u8_url = movie.get('movieurl', '')
                     v_id = f"{prefix}_direct${movie.get('id')}${base64.b64encode(m3u8_url.encode('utf-8')).decode('utf-8')}" if m3u8_url else f"{prefix}${movie.get('id')}"
                     videos.append({'vod_id': v_id, 'vod_name': movie.get('title', ''), 'vod_pic': self.get_proxy_url('image', movie.get('imgurl', '')), 'vod_remarks': movie.get('duration', ''), 'style': {'type': 'rect', 'ratio': 1.33}})
-            return {'list': videos, 'page': pg_int, 'pagecount': 99 if videos else pg_int, 'limit': 20, 'total': 999}
+            return {'list': videos or (self._diag_card() if pg_int == 1 else []), 'page': pg_int, 'pagecount': 99 if videos else pg_int, 'limit': 20, 'total': 999}
         
         try:
             if tid == 'manhua':
@@ -324,11 +400,13 @@ class Spider(BaseSpider):
                 for item in records:
                     videos.append({'vod_id': f"video_live${item.get('stream')}", 'vod_name': item.get('title', item.get('username', '直播间')), 'vod_pic': item.get('snapshot', item.get('avatarUrl', '')), 'vod_remarks': "🔴 直播中" if item.get('isOnline') else "未开播", 'style': {'type': 'rect', 'ratio': 1.33}})
 
-            return {'list': videos, 'page': pg_int, 'pagecount': 99 if videos else pg_int, 'limit': 20, 'total': 999}
+            return {'list': videos or (self._diag_card() if pg_int == 1 else []), 'page': pg_int, 'pagecount': 99 if videos else pg_int, 'limit': 20, 'total': 999}
         except Exception as e:
-            return {'list': [], 'page': pg_int, 'pagecount': 1}
+            self._diag = str(e)[:80]
+            return {'list': self._diag_card() if pg_int == 1 else [], 'page': pg_int, 'pagecount': pg_int}
 
     def searchContent(self, key, quick, pg="1"):
+        self._begin()
         videos = []
         p = int(pg) if pg else 1
         enc_key = base64.b64encode(key.encode('utf-8')).decode('utf-8')
@@ -350,9 +428,10 @@ class Spider(BaseSpider):
         except:
             pass
             
-        return {'list': videos, 'page': int(pg), 'pagecount': 1, 'limit': 30, 'total': 99}
+        return {'list': videos or self._diag_card('搜索无结果/失败'), 'page': int(pg), 'pagecount': 1, 'limit': 30, 'total': 99}
 
     def detailContent(self, ids):
+        self._begin()
         vod_id = ids[0]
         vod = {'vod_id': vod_id}
 
@@ -524,9 +603,14 @@ class Spider(BaseSpider):
                 vod['vod_play_url'] = f"Play${url}"
                 vod['vod_player'] = "video"
 
+            if not vod.get('vod_play_url') and not vod.get('vod_name'):
+                vod.update({'vod_name': 'R星精选 诊断', 'vod_content': getattr(self, '_diag', ''),
+                            'vod_play_from': '诊断', 'vod_play_url': '提示$diag'})
             return {'list': [vod]}
         except Exception as e:
-            return {'list': []}
+            return {'list': [{'vod_id': vod_id, 'vod_name': 'R星精选 诊断', 'vod_pic': '',
+                              'vod_content': str(e)[:120], 'vod_play_from': '诊断',
+                              'vod_play_url': '提示$diag'}]}
 
     def playerContent(self, flag, id, vipFlags):
         try:
@@ -617,7 +701,7 @@ class Spider(BaseSpider):
         url = base64.b64decode(param.get('url')).decode('utf-8')
 
         try:
-            r = self.session.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10, verify=False)
+            r = self.session.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=8, verify=False)
             
             if '.bnc' in url:
                 cipher_bytes = r.content

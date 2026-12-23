@@ -5,6 +5,7 @@
 import re
 import json
 import urllib.parse
+import time
 from urllib.parse import quote
 
 from base.spider import Spider as BaseSpider
@@ -91,6 +92,22 @@ class Spider(BaseSpider):
 
     def init(self, extend=""):
         self.extend = extend or ""
+        self._diag = ""
+        # ext 可传 {"host":...} 或直链,域名轮换不用改代码;init 不联网
+        try:
+            cfg = json.loads(extend) if isinstance(extend, str) and extend.strip().startswith("{") else {}
+            h = str(cfg.get("host") or "").strip().rstrip("/")
+            if not h and isinstance(extend, str) and extend.strip().startswith("http"):
+                h = extend.strip().rstrip("/")
+            if h:
+                self.host = h
+                self.headers["Referer"] = h + "/"
+        except Exception:
+            pass
+
+    def _diag_card(self, what="列表失败"):
+        return [{"vod_id": "diag", "vod_name": "1色 诊断", "vod_pic": "",
+                 "vod_remarks": (what + " " + getattr(self, "_diag", "") + " host=" + self.host)[:90]}]
 
     def homeContent(self, filter):
         return {"class": self.classes, "filters": self.filters if filter else {}}
@@ -134,6 +151,8 @@ class Spider(BaseSpider):
             html = self._fetch_html(url)
             items = self._parse_video_list(html)
             page_count = self._parse_page_count(html)
+            if not items and pg == "1":
+                items = self._diag_card("列表失败/解析空")
             return {
                 "list": items,
                 "page": int(pg),
@@ -158,7 +177,9 @@ class Spider(BaseSpider):
         detail_url = f"{self.host}/sp/index.php/vod/detail/id/{vid}.html"
         html = self._fetch_html(detail_url)
         if not html:
-            return {"list": []}
+            return {"list": [{"vod_id": vid, "vod_name": "1色 诊断", "vod_pic": "",
+                              "vod_content": getattr(self, "_diag", ""), "vod_play_from": "诊断",
+                              "vod_play_url": "提示$diag"}]}
 
         title = self._extract_title(html) or f"视频{vid}"
         pic = self._extract_pic(html) or ""
@@ -265,6 +286,8 @@ class Spider(BaseSpider):
         url = f"{self.host}/sp/index.php/vod/search/page/{pg}/wd/{quote(key)}.html"
         html = self._fetch_html(url)
         items = self._parse_video_list(html)
+        if not items and pg == "1":
+            items = self._diag_card("搜索无结果/失败")
         return {"list": items, "page": int(pg)}
 
     def playerContent(self, flag, id, vipFlags):
@@ -332,7 +355,7 @@ class Spider(BaseSpider):
             if not target or not re.match(r"^https?://", target, re.I):
                 return [400, "text/plain", b"invalid url"]
 
-            resp = self.fetch(target, headers=self.headers, timeout=15)
+            resp = self.fetch(target, headers=self.headers, timeout=10)
             if not resp:
                 return [502, "text/plain", b"fetch failed"]
 
@@ -458,7 +481,11 @@ class Spider(BaseSpider):
             else:
                 full_url = url + "?" + urllib.parse.urlencode(params)
         try:
-            resp = self.fetch(full_url, headers=self.headers, timeout=15)
+            resp = self.fetch(full_url, headers=self.headers, timeout=10)
+            code = getattr(resp, "status_code", 200)
+            if code and code >= 400:
+                self._diag = "HTTP %s" % code
+                return ""
             if resp is None:
                 return ""
             if hasattr(resp, "text"):
@@ -485,6 +512,7 @@ class Spider(BaseSpider):
                 return resp
             return str(resp)
         except Exception as e:
+            self._diag = type(e).__name__ + " " + str(e)[:60]
             return ""
 
     def _fetch_art_list(self, tid, pg, content_type):
@@ -797,7 +825,7 @@ class Spider(BaseSpider):
     def _fetch_and_clean_m3u8(self, url):
         """获取m3u8内容并清理广告分片"""
         try:
-            resp = self.fetch(url, headers=self.headers, timeout=15)
+            resp = self.fetch(url, headers=self.headers, timeout=10)
             if not resp:
                 return None
             text = ""

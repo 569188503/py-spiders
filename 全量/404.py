@@ -16,7 +16,7 @@ import gzip
 import urllib.request
 import urllib.error
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 from base.spider import Spider
 
 sys.path.append('..')
@@ -37,7 +37,12 @@ class Spider(Spider):
         except Exception:
             self._ctx = None
         self.ua = "Mozilla/5.0 (Linux; Android 16; 2510DRK44C Build/BP2A.250605.031.A3; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/143.0.7499.192 Mobile Safari/537.36"
-        self.xurl = self.get_domain()
+        # init 轻量零网络：域名发现推迟到首次内容请求共用其 11 秒总时限
+        # (原 init 发布页10s+探活8s，手机打开源就转圈)
+        self.xurl = "https://404xav.de"
+        self._domain_resolved = False
+        self._domain_ok = False
+        self._diag = ""
         self.headerx = {
             "User-Agent": self.ua,
             "Origin": self.xurl,
@@ -86,8 +91,11 @@ class Spider(Spider):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
             return None
 
-    def _http(self, url, timeout=15, max_redir=5):
-        """返回 (status, final_url, text)。手动跟随重定向，中文域名转 punycode。失败返回 (None, url, '')。"""
+    def _http(self, url, timeout=15, max_redir=5, deadline=None):
+        """返回 (status, final_url, text)。手动跟随重定向，中文域名转 punycode。失败返回 (None, url, '')。
+        timeout 是含全部重定向跳的总上限，不是每跳各一份。"""
+        if deadline is None:
+            deadline = time.time() + timeout
         if not hasattr(self, '_ctx') or self._ctx is None:
             try:
                 self._ctx = ssl.create_default_context()
@@ -97,6 +105,8 @@ class Spider(Spider):
                 self._ctx = None
         cur = url
         for _ in range(max_redir + 1):
+            if deadline - time.time() <= 0.3:
+                return None, cur, '' 
             try:
                 req = urllib.request.Request(self._to_ascii_url(cur), headers={
                     "User-Agent": self.ua,
@@ -109,7 +119,7 @@ class Spider(Spider):
                     urllib.request.HTTPSHandler(context=self._ctx),
                     urllib.request.HTTPHandler(),
                 )
-                r = opener.open(req, timeout=timeout)
+                r = opener.open(req, timeout=max(0.3, deadline - time.time()))
                 try:
                     raw = r.read()
                 except Exception as _e:
@@ -139,14 +149,34 @@ class Spider(Spider):
                 return None, cur, ''
         return None, cur, ''
 
-    def _req(self, url, timeout=15):
-        """带一次重试的页面抓取，失败返回 ''。"""
-        for _ in range(5):
-            st, final, text = self._http(url, timeout=min(timeout,10))
+    def _req(self, url, timeout=15, deadline=None):
+        """页面抓取：最多 2 次尝试、全程共用 deadline(默认11秒)。
+        原先重试5次x10s+sleep，单页最坏52秒，分类页转圈到壳超时。"""
+        if deadline is None:
+            deadline = time.time() + 11
+        for attempt in range(2):
+            if deadline - time.time() <= 0.5:
+                break
+            st, final, text = self._http(url, deadline=deadline)
             if st == 200 and text:
                 return text
-            time.sleep(0.5)
+            self._diag = "%s st=%s" % (url.split("/")[2] if "//" in url else url, st)
+            if attempt == 0 and deadline - time.time() > 3:
+                time.sleep(0.3)
         return ""
+
+    def _diag_card(self, what):
+        return [{"vod_id": "diag", "vod_name": "404 诊断", "vod_pic": "",
+                 "vod_remarks": (what + " " + self._diag)[:90]}]
+
+    def _ensure_domain(self, deadline):
+        if getattr(self, "_domain_resolved", False):
+            return self.xurl
+        self.xurl = self.get_domain(deadline)
+        self._domain_resolved = True
+        self.headerx = {"User-Agent": self.ua, "Origin": self.xurl,
+                        "Referer": self.xurl + "/"}
+        return self.xurl
 
     # ---------- 自动挡：域名发现 ----------
     def _parse_publish_page(self, text):
@@ -186,9 +216,11 @@ class Spider(Spider):
                     domains.append(d)
         return domains
 
-    def _probe(self, domain):
+    def _probe(self, domain, deadline=None):
         """探活一个候选域名：取真实列表页，含 cell_box 才算通。返回最终 URL，失败返回 None。"""
-        st, final, text = self._http(domain + "/list/cangku/0/1.html", timeout=8)
+        if deadline is None:
+            deadline = time.time() + 6
+        st, final, text = self._http(domain + "/list/cangku/0/1.html", deadline=deadline)
         if st == 200 and text and ("cell_box" in text or "web_api_types" in text):
             # ★ 只取 origin（协议+域名），不要带 /list/... 路径！
             # 原先直接返回 final（带完整路径）会污染 xurl，导致之后所有
@@ -203,48 +235,74 @@ class Spider(Spider):
             return (final or domain).rstrip("/")
         return None
 
-    def get_domain(self):
+    def get_domain(self, deadline=None):
+        if deadline is None:
+            deadline = time.time() + 11
         if not hasattr(self, '_domain_cache'):
             self._domain_cache = None
             self._domain_cache_time = 0
         now = int(time.time())
         if self._domain_cache and now - self._domain_cache_time < 1800:
-            st, _f, text = self._http(self._domain_cache, timeout=5)
+            st, _f, text = self._http(self._domain_cache,
+                                      deadline=min(deadline, time.time() + 3))
             if st == 200 and text and len(text) > 100:
+                self._domain_ok = True
                 return self._domain_cache
             self._domain_cache = None
             self._domain_cache_time = 0
-
         candidates = []
+        # 发布页(github.io 移动端可能打不开)限时4秒，挂了还有保底域名竞速，不死等
         try:
-            st, _f, text = self._http("https://404xav.github.io/url8/", timeout=10)
+            st, _f, text = self._http("https://404xav.github.io/url8/",
+                                      deadline=min(deadline, time.time() + 4))
             if st == 200 and text:
                 candidates = self._parse_publish_page(text)
+            else:
+                self._diag = "发布页 st=%s" % st
         except Exception:
             pass
         for fb in ["https://404xav.de", "https://404xav.us", "https://404xav.cc"]:
             if fb not in candidates:
                 candidates.append(fb)
-
         winner = None
-        if candidates:
-            with ThreadPoolExecutor(max_workers=min(5, len(candidates))) as ex:
-                futs = {ex.submit(self._probe, c): c for c in candidates}
-                for fut in as_completed(futs):
-                    try:
-                        u = fut.result(timeout=12)
-                    except Exception:
-                        u = None
-                    if u:
-                        winner = u
+        if candidates and deadline - time.time() > 0.5:
+            ex = ThreadPoolExecutor(max_workers=min(6, len(candidates)))
+            try:
+                pending = {ex.submit(self._probe, c, deadline) for c in candidates}
+                while pending:
+                    left = deadline - time.time()
+                    if left <= 0:
                         break
+                    done, pending = wait(pending, timeout=left,
+                                         return_when=FIRST_COMPLETED)
+                    if not done:
+                        break
+                    for fut in done:
+                        try:
+                            u = fut.result()
+                        except Exception:
+                            u = None
+                        if u:
+                            winner = u
+                            break
+                    if winner:
+                        break
+            finally:
+                try:
+                    ex.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    ex.shutdown(wait=False)
         if winner:
             self._domain_cache = winner
             self._domain_cache_time = now
+            self._domain_ok = True
             return winner
+        self._domain_ok = False
+        self._diag = (self._diag + " 候选%d个全不通" % len(candidates)).strip()
         if candidates:
+            # 不把死域名缓存30分钟：短缓存60秒，下次进源重新发现
             self._domain_cache = candidates[0]
-            self._domain_cache_time = now
+            self._domain_cache_time = now - 1800 + 60
             return candidates[0]
         return "https://4042613.art"
 
@@ -382,6 +440,10 @@ class Spider(Spider):
                 im = re.search(r'<img[^>]*(?:data-original|src)="([^"]+)"', cell)
                 if im:
                     pic = im.group(1)
+                    if pic.startswith('//'):
+                        pic = 'https:' + pic
+                    elif pic.startswith('/'):
+                        pic = self.xurl + pic
                 remark = ''
                 rm = re.search(r'<div class="v_time">(.*?)</div>', cell, re.DOTALL)
                 if rm:
@@ -401,9 +463,11 @@ class Spider(Spider):
         return {"list": []}
 
     def homeContent(self, filter):
+        deadline = time.time() + 11
+        self._ensure_domain(deadline)
         classes = []
         try:
-            page_html = self._req(self.xurl + "/")
+            page_html = self._req(self.xurl + "/", deadline=deadline)
             idx_start = page_html.find('class="index_list"')
             idx_end = page_html.find('</ul>', idx_start)
             block = page_html[idx_start:idx_end + 5] if idx_start > 0 else page_html
@@ -467,8 +531,13 @@ class Spider(Spider):
         return {"class": classes, "list": [], "filters": {}}
 
     def categoryContent(self, cid, pg, filter, ext):
+        deadline = time.time() + 11
+        self._ensure_domain(deadline)
         result = {}
         page = int(pg) if pg else 1
+        if str(cid) == "diag":
+            return {'list': self._diag_card("诊断"), 'page': 1, 'pagecount': 1,
+                    'limit': 1, 'total': 1}
         if cid.startswith("dir_"):
             href = cid[4:]
             if page == 1:
@@ -478,20 +547,27 @@ class Spider(Spider):
                     url = "%s%s/%d.html" % (self.xurl, href[:-5], page)
                 else:
                     url = "%s%s/%d.html" % (self.xurl, href, page)
-            html_text = self._req(url)
+            html_text = self._req(url, deadline=deadline)
             videos = self.parse_movies(html_text)
+            if not videos and page == 1:
+                videos = self._diag_card("列表失败/无内容")
+                result.update({'list': videos, 'page': 1, 'pagecount': 1,
+                               'limit': 1, 'total': 1})
+                return result
             result['list'] = videos
             result['page'] = pg
-            result['pagecount'] = 9999
+            result['pagecount'] = 9999 if videos else page
             result['limit'] = 90
-            result['total'] = 999999
+            result['total'] = 999999 if videos else (page - 1) * 90
             return result
         if cid in self.folder_cates:
             url = "%s/list/%s/0/1.html" % (self.xurl, cid)
-            html_text = self._req(url)
+            html_text = self._req(url, deadline=deadline)
             videos = self.parse_folders(html_text)
             if not videos:
                 videos = self.parse_movies(html_text)
+            if not videos:
+                videos = self._diag_card("列表失败/无内容")
             result['list'] = videos
             result['page'] = 1
             result['pagecount'] = 1
@@ -499,25 +575,39 @@ class Spider(Spider):
             result['total'] = len(videos)
         else:
             url = "%s/list/%s/0/%d.html" % (self.xurl, cid, page)
-            html_text = self._req(url)
+            html_text = self._req(url, deadline=deadline)
             videos = self.parse_movies(html_text)
+            if not videos and page == 1:
+                return {'list': self._diag_card("列表失败/无内容"), 'page': 1,
+                        'pagecount': 1, 'limit': 1, 'total': 1}
             result['list'] = videos
             result['page'] = pg
-            result['pagecount'] = 9999
+            result['pagecount'] = 9999 if videos else page
             result['limit'] = 90
-            result['total'] = 999999
+            result['total'] = 999999 if videos else (page - 1) * 90
         return result
 
     def detailContent(self, ids):
+        deadline = time.time() + 13
         did = ids[0]
-        title = self._get_title(did)
+        if str(did) == "diag":
+            return {"list": [{"vod_id": "diag", "vod_name": "404 诊断",
+                              "vod_pic": "", "vod_remarks": self._diag,
+                              "vod_content": "域名/列表请求失败：" + self._diag,
+                              "vod_play_from": "说明", "vod_play_url": "诊断$diag"}]}
+        self._ensure_domain(deadline)
+        # 详情页只抓一次(原先 _get_title 抓一遍、详情再抓一遍,各重试5次)
+        page_html = self._req(did, deadline=deadline)
+        title = ""
+        tm = re.search(r'<title>(.*?)</title>', page_html or "")
+        if tm:
+            title = html.unescape(re.sub(r'[\s\u200b]+', '', tm.group(1)).split('|')[0].strip())
         if not title:
             title = did.split('/')[-1].replace('.html', '') if '/' in did else did
         play_url = ""
         pic = ""
         info = None
         try:
-            page_html = self._req(did)
             play_url, info = self._get_play_info(page_html)
             if isinstance(info, list) and len(info) > 1 and isinstance(info[1], str) and info[1].startswith('http'):
                 pic = info[1]
@@ -531,12 +621,12 @@ class Spider(Spider):
                 "type_name": "影片",
                 "vod_year": "",
                 "vod_area": "",
-                "vod_remarks": "已失效",
+                "vod_remarks": "已失效 " + self._diag,
                 "vod_actor": "",
                 "vod_director": "",
-                "vod_content": "该视频源站已删除或暂无资源",
+                "vod_content": "该视频源站已删除或暂无资源 " + self._diag,
                 "vod_play_from": "已失效",
-                "vod_play_url": ""
+                "vod_play_url": "暂无播放地址$diag"
             }]}
         # 分辨率放线路里（每条线路一个清晰度），选集只留“正片”：
         # 线路 = 360p / 480p / 1080p / 嗅探播放，点哪条线路就是哪个清晰度，
@@ -544,11 +634,13 @@ class Spider(Spider):
         # master 取不到分集时，只给一个直连入口，地址原样直出。
         variants = []
         if '.m3u8' in play_url:
-            # 取 master 解析出全部清晰度；超时放宽到 20s 并重试一次，
-            # 保证 360p/480p/1080p 都显示出来让用户自己选。
+            # 取 master 解析全部清晰度让用户选；与详情共用13秒总时限，
+            # 原先 2x20s 叠在两次详情抓取(各52s)之后最坏一百多秒。
             for _try in range(2):
+                if deadline - time.time() <= 1:
+                    break
                 try:
-                    st, _f, mtext = self._http(play_url, timeout=20)
+                    st, _f, mtext = self._http(play_url, deadline=deadline)
                     if st == 200 and mtext and '#EXT-X-STREAM-INF' in mtext:
                         variants = self._parse_master_variants(mtext, play_url)
                         break
@@ -592,7 +684,11 @@ class Spider(Spider):
             "Origin": self.xurl,
             "Referer": self.xurl + "/",
         }
-        if flag == "嗅探播放":
+        if str(id) == "diag" or not id:
+            result["parse"] = 0
+            result["url"] = ""
+            result["msg"] = "暂无播放地址 " + getattr(self, "_diag", "")
+        elif flag == "嗅探播放":
             result["parse"] = 1
             result["url"] = id
         else:
@@ -604,9 +700,18 @@ class Spider(Spider):
         return self.searchContentPage(key, quick, pg)
 
     def searchContentPage(self, key, quick, page):
+        deadline = time.time() + 11
+        self._ensure_domain(deadline)
+        page = int(page or 1)
         url = '%s/search/cangku/%s/%s.html' % (self.xurl, urllib.parse.quote(key), page)
-        html_text = self._req(url)
+        html_text = self._req(url, deadline=deadline)
         videos = self.parse_movies(html_text)
+        if not videos:
+            if page > 1:
+                return {'list': [], 'page': page, 'pagecount': page,
+                        'limit': 90, 'total': (page - 1) * 90}
+            return {'list': self._diag_card("搜索无结果/失败"), 'page': 1,
+                    'pagecount': 1, 'limit': 1, 'total': 1}
         return {
             'list': videos,
             'page': page,
@@ -616,4 +721,4 @@ class Spider(Spider):
         }
 
     def localProxy(self, params):
-        return None
+        return [404, "text/plain", b""]

@@ -116,35 +116,41 @@ class Spider(Spider):
             if getattr(r, "status_code", 200) >= 500:
                 return None
             text = r.text if hasattr(r, "text") else r.content.decode("utf-8", errors="ignore")
-            if "Just a moment" in text or len(text) < 800 or ("站点维护中" in text and len(text) < 3000):
+            if "Just a moment" in text or "cf_chl" in text or "Attention Required" in text or len(text) < 800 or ("站点维护中" in text and len(text) < 3000):
                 return None
             return (text, h)
         except Exception:
             return None
 
-    def _request(self, path):
+    def _diag_card(self, what="列表失败"):
+        return [{"vod_id": "diag", "vod_name": "18AV 诊断", "vod_pic": "",
+                 "vod_remarks": (what + " " + getattr(self, "_diag", ""))[:90]}]
+
+    def _request(self, path, deadline=None):
+        # 共享总时限 12s;胜出即走不等慢域名(原 with 会等全部 future)
+        deadline = deadline or (time.time() + 12)
         hosts = self._ordered_hosts()
         prefer = [h for h in ([self.host] if self.host else []) + self._alive_hosts if h][:3]
-        if prefer:
-            with ThreadPoolExecutor(max_workers=len(prefer)) as ex:
-                futures = {ex.submit(self._fetch_one, h, path, 2): h for h in prefer}
-                for f in as_completed(futures):
-                    res = f.result()
-                    if res:
-                        self._mark_alive(res[1])
-                        return res
+        batches = [prefer] if prefer else []
         rest = [h for h in hosts if h not in prefer][:8] or hosts
-        for batch_size, timeout in [(4, 3), (4, 4)]:
-            batch = rest[:batch_size]
-            if not batch: break
-            rest = rest[batch_size:]
-            with ThreadPoolExecutor(max_workers=len(batch)) as ex:
-                futures = {ex.submit(self._fetch_one, h, path, timeout): h for h in batch}
-                for f in as_completed(futures):
+        batches += [rest[i:i + 4] for i in range(0, len(rest), 4)]
+        for batch in batches:
+            left = deadline - time.time()
+            if left <= 0.5:
+                break
+            ex = ThreadPoolExecutor(max_workers=len(batch))
+            try:
+                futures = [ex.submit(self._fetch_one, h, path, min(4, left)) for h in batch]
+                for f in as_completed(futures, timeout=max(0.5, deadline - time.time())):
                     res = f.result()
                     if res:
                         self._mark_alive(res[1])
                         return res
+            except Exception:
+                pass
+            finally:
+                ex.shutdown(wait=False, cancel_futures=True)
+        self._diag = "全部域名不可用/超时 " + ",".join(hosts)
         raise Exception("所有HOST不可用")
 
     def _get(self, path):
@@ -395,14 +401,17 @@ class Spider(Spider):
                 return {"list": [], "page": pg, "pagecount": int(pg) if pg.isdigit() else 1, "limit": 24, "total": 99999}
 
         except Exception:
-            return {"list": [], "page": pg, "pagecount": int(pg) if pg.isdigit() else 1, "limit": 24, "total": 99999}
+            return {"list": self._diag_card() if pg == "1" else [], "page": pg, "pagecount": int(pg) if pg.isdigit() else 1, "limit": 24, "total": 99999}
 
     def searchContent(self, key, quick, pg="1"):
         all_videos = []
         key_path = quote(key, safe="")
+        deadline = time.time() + 12
         for p in range(1, 11):
+            if time.time() > deadline:
+                break
             try:
-                html = self._get(f"/zh/searchform_search/all/{key_path}/{p}.html")
+                html = self._request(f"/zh/searchform_search/all/{key_path}/{p}.html", deadline)[0]
                 if "站点维护中" in html or len(html) < 2000:
                     break
                 videos = self._parse_list(html)
@@ -412,7 +421,7 @@ class Spider(Spider):
                 time.sleep(0.15)
             except Exception:
                 break
-        return {"list": all_videos}
+        return {"list": all_videos or self._diag_card("搜索无结果/失败")}
 
     def detailContent(self, ids):
         try:

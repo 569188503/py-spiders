@@ -319,7 +319,7 @@ class _Relay(object):
         p = self.ensure()
         if not p:
             return ''
-        return 'http://127.0.0.1:%d/img?u=%s&v=%s' % (
+        return 'http://127.0.0.1:%d/img?u=%s&v=%s&f=cover.jpg' % (
             p, base64.urlsafe_b64encode(str(pic).encode('utf-8')).decode('ascii').rstrip('='),
             urllib.parse.quote(str(vid or '')))
 
@@ -378,7 +378,9 @@ class Spider(_Spider):
     def __init__(self, *args, **kwargs):
         self.api = API_HOST
         self.site = SITE_ID
-        self.timeout = 20
+        self.timeout = 8
+        self._tls = threading.local()
+        self._last_err = ''
         self.headers = {
             'User-Agent': UA,
             'Accept': 'application/json, text/plain, */*',
@@ -436,33 +438,45 @@ class Spider(_Spider):
             pass
 
     # ---------------- HTTP ----------------
+    def _diag(self, why=''):
+        return {'vod_id': 'diag@fanqie', 'vod_name': '⚠️ 暂无内容（点开看原因）',
+                'vod_pic': '', 'vod_remarks': '诊断',
+                'vod_content': '番茄视频接口没返回数据。%s 常见原因：移动网络打不开接口域 sm-api.wieuc.com、'
+                               '接口临时故障。换网络/挂 VPN 后重试；一直不行说明接口域已轮换，需更新源。' % (why or self._last_err)}
+
     def _http(self, url, want='text'):
+        # 总时限封顶：双通道(requests→urllib)共享一个 deadline，不叠乘
+        deadline = getattr(self._tls, 'deadline', 0) or (time.time() + 9)
         last = ''
         for attempt in range(2):
-            if requests is not None:
+            remain = deadline - time.time()
+            if remain < 1.2:
+                break
+            to = max(1.0, min(float(self.timeout), remain))
+            if attempt == 0 and requests is not None:
                 try:
-                    r = requests.get(url, timeout=self.timeout, headers=self.headers, verify=False)
+                    r = requests.get(url, timeout=to, headers=self.headers, verify=False)
                     if r.status_code == 200 and (r.text or r.content):
                         return r.text if want == 'text' else r.content
                     last = 'http %s' % r.status_code
                 except Exception as e:
                     last = str(e)[:100]
+                continue
             try:
                 req = urllib.request.Request(url, headers=self.headers)
-                raw = urllib.request.urlopen(req, timeout=self.timeout).read()
+                raw = urllib.request.urlopen(req, timeout=to).read()
                 if raw[:2] == b'\x1f\x8b':
                     raw = gzip.GzipFile(fileobj=io.BytesIO(raw)).read()
                 if raw:
                     return raw.decode('utf-8', 'replace') if want == 'text' else raw
             except Exception as e:
                 last = str(e)[:100]
-            if attempt == 0:
-                time.sleep(0.5)
+        self._last_err = last
         self._log('request fail %s (%s)' % (url.split('?')[0], last))
         return '' if want == 'text' else None
 
     def _fetch_bytes(self, url, timeout=None):
-        to = timeout or self.timeout
+        to = min(float(timeout or self.timeout), 8.0)
         if requests is not None:
             try:
                 r = requests.get(url, timeout=to, headers=self.img_headers, verify=False)
@@ -609,6 +623,7 @@ class Spider(_Spider):
 
     # ---------------- 五入口 ----------------
     def homeContent(self, filter=False):
+        self._tls.deadline = time.time() + 12
         self._ensure_classes()
         root = {'class': list(self._classes)}
         if filter:
@@ -624,13 +639,14 @@ class Spider(_Spider):
                         vals.append({'n': str(t.get('name') or ''), 'v': 't%s' % t.get('id')})
                 fl[tid] = [{'key': 'tag', 'name': '标签', 'value': vals}]
             root['filters'] = fl
-        root['list'] = self._cards(self._items(self._api(self._list_path('new', 1, ''))))
+        root['list'] = self._cards(self._items(self._api(self._list_path('new', 1, '')))) or [self._diag()]
         return root
 
     def homeVideoContent(self):
         return {'list': self._cards(self._items(self._api(self._list_path('new', 1, ''))))}
 
     def categoryContent(self, tid, pg, filter, extend):
+        self._tls.deadline = time.time() + 12
         self._ensure_classes()
         try:
             page = max(1, int(str(pg or '1').strip()))
@@ -647,9 +663,12 @@ class Spider(_Spider):
         d = self._data(r)
         pages = int(d.get('pages') or 0) or (page + 1 if len(lst) >= PER else page)
         total = int(d.get('total') or 0) or len(lst)
+        if not lst and page == 1:
+            lst = [self._diag()]
         return {'page': page, 'pagecount': pages, 'limit': len(lst), 'total': total, 'list': lst}
 
     def detailContent(self, ids):
+        self._tls.deadline = time.time() + 11
         target = ''
         if isinstance(ids, (list, tuple)) and ids:
             target = str(ids[0] or '').strip()
@@ -659,10 +678,13 @@ class Spider(_Spider):
             target = target[7:]
         vid = ''.join(c for c in target if c.isdigit())[:12]
         if not vid:
-            return {'list': []}
+            v = self._diag(); v['vod_play_from'] = '诊断'; v['vod_play_url'] = '提示$https://' + self.api + '/'
+            return {'list': [v]}
         d = self._data(self._api('/api/vod/video/%s?site_id=%d' % (vid, self.site)))
         if not d:
-            return {'list': []}
+            v = self._diag(); v['vod_id'] = target or vid
+            v['vod_play_from'] = '诊断'; v['vod_play_url'] = '提示$https://' + self.api + '/'
+            return {'list': [v]}
         nm = str(d.get('name') or '').strip() or (SITE_NAME + ' ' + vid)
         pic = str(d.get('pic') or d.get('pic_thumb') or '')
         pic = pic if pic.startswith('http') else ('https://' + IMG_HOST + pic)
@@ -699,6 +721,7 @@ class Spider(_Spider):
         return {'list': [vod]}
 
     def searchContent(self, key, quick, pg='1'):
+        self._tls.deadline = time.time() + 11
         kw = str(key or '').strip()
         if not kw:
             return {'list': []}
@@ -713,6 +736,8 @@ class Spider(_Spider):
         d = self._data(r)
         pages = int(d.get('pages') or 0) or (page + 1 if len(lst) >= PER else page)
         total = int(d.get('total') or 0) or len(lst)
+        if not lst and page == 1:
+            lst = [self._diag('没搜到「%s」，也可能是接口没返回。' % kw)]
         return {'page': page, 'pagecount': pages, 'limit': len(lst), 'total': total, 'list': lst}
 
     def playerContent(self, flag, id, vipFlags=None):
@@ -723,7 +748,7 @@ class Spider(_Spider):
             u = u.split('$')[-1]
         if u.startswith('http'):
             return {'parse': 0, 'playUrl': '', 'url': u,
-                    'header': json.dumps({'User-Agent': UA, 'Referer': 'https://' + IMG_HOST + '/'})}
+                    'header': {'User-Agent': UA, 'Referer': 'https://' + IMG_HOST + '/'}}
         vid = ''.join(c for c in u if c.isdigit())[:12]
         if vid:
             d = self._data(self._api('/api/vod/video/%s?site_id=%d' % (vid, self.site)))
@@ -731,8 +756,8 @@ class Spider(_Spider):
             if p:
                 full = p if p.startswith('http') else ('https://' + LINE_HOST[0] + p)
                 return {'parse': 0, 'playUrl': '', 'url': full,
-                        'header': json.dumps({'User-Agent': UA, 'Referer': 'https://' + IMG_HOST + '/'})}
-        return {'parse': 0, 'playUrl': '', 'url': u, 'header': json.dumps({'User-Agent': UA})}
+                        'header': {'User-Agent': UA, 'Referer': 'https://' + IMG_HOST + '/'}}
+        return {'parse': 0, 'playUrl': '', 'url': u, 'header': {'User-Agent': UA}}
 
     def localProxy(self, param):
         """部分壳会走 localProxy 取图：这里直接把裸图以 base64 回给壳（不依赖本机 http 口）"""

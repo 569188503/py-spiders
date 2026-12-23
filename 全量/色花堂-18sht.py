@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # 色花堂 18sht：中转站 https://wbdtnzgdq.cc/ 每次打开抓最新主站域名自动替换
-import base64, html as _html, json, re, time, urllib.parse, urllib.request
+import base64, html as _html, json, re, threading, time, urllib.parse, urllib.request
 try:
     from base.spider import Spider as _Base
 except Exception:
@@ -85,7 +85,7 @@ def _dec_img(data):
 
 class Spider(_Base):
     def __init__(self):
-        self._host = None; self._host_ts = 0
+        self._host = None; self._host_ts = 0; self._last_err = ""
     def init(self, extend=""):
         return True
     def getName(self):
@@ -106,7 +106,7 @@ class Spider(_Base):
             return pic
         sep = "&" if "?" in base else "?"
         return base + sep + ("" if "do=" in base else "do=py&") + "type=img&u=" + urllib.parse.quote(
-            base64.urlsafe_b64encode(pic.encode()).decode(), safe="")
+            base64.urlsafe_b64encode(pic.encode()).decode(), safe="") + "&f=cover.jpg"
     def localProxy(self, param):
         p = param or {}
         if isinstance(p, str):
@@ -125,7 +125,7 @@ class Spider(_Base):
         try:
             url = base64.urlsafe_b64decode((u + "=" * (-len(u) % 4)).encode()).decode()
             req = urllib.request.Request(url, headers={"User-Agent": UA})
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with urllib.request.urlopen(req, timeout=8) as r:
                 body = r.read()
             if body[:3] == b"\xff\xd8\xff" or body[:4] == b"\x89PNG" or body[:4] == b"GIF8" or body[8:12] == b"WEBP":
                 return [200, "image/jpeg", body, {"Cache-Control": "max-age=86400"}]
@@ -137,7 +137,7 @@ class Spider(_Base):
         except Exception as e:
             return [502, "text/plain", ("img proxy failed %s" % e).encode(), {}]
 
-    def _fetch(self, url, referer=None, timeout=20):
+    def _fetch(self, url, referer=None, timeout=8):
         headers = {"User-Agent": UA, "Accept-Encoding": "identity",
                    "Accept-Language": "zh-CN,zh;q=0.9"}
         if referer:
@@ -152,50 +152,115 @@ class Spider(_Base):
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.read().decode("utf-8", "ignore")
 
-    def _resolve_host(self, force=False):
-        # 每次打开（实例新建/缓存过期/失败）先抓中转站，取最新主站域名
+    def _diag(self, why=""):
+        return {"vod_id": "diag@18sht", "vod_name": "⚠️ 暂无内容（点开看原因）", "vod_pic": "",
+                "vod_remarks": "诊断",
+                "vod_content": "色花堂没返回数据。%s 常见原因：移动网络打不开中转/主站（pages.dev、"
+                               "github.io 在移动数据上常打不开）。换网络/挂 VPN 后重试；一直不行说明域名已轮换，需更新源。" % why}
+
+    def _race(self, funcs, deadline):
+        """并行竞速，第一个真值胜出；线程没真启动则串行兜底。总时限 deadline 封顶。"""
+        box = {}
+        def run(i, fn):
+            try:
+                v = fn()
+                if v:
+                    box.setdefault("v", v)
+            except Exception as e:
+                box.setdefault("err", "%s: %s" % (type(e).__name__, str(e)[:60]))
+        ths = []
+        for i, fn in enumerate(funcs):
+            t = threading.Thread(target=run, args=(i, fn), daemon=True)
+            t.start()
+            if t.ident is not None:
+                ths.append(t)
+        if not ths:
+            for i, fn in enumerate(funcs):
+                if time.time() > deadline:
+                    break
+                run(i, fn)
+                if "v" in box:
+                    break
+        else:
+            while time.time() < deadline and "v" not in box and any(t.is_alive() for t in ths):
+                time.sleep(0.05)
+        self._last_err = box.get("err", getattr(self, "_last_err", ""))
+        return box.get("v")
+
+    def _resolve_host(self, force=False, deadline=None):
+        # 中转站并行竞速取最新主站域名，再并行探活候选；全程一个 deadline 封顶
         if self._host and not force and time.time() - self._host_ts < 1800:
             return self._host
-        for t in TRANSITS:
-            try:
-                page = self._fetch(t + "/", timeout=15)
-            except Exception:
-                continue
+        deadline = deadline or (time.time() + 9)
+        def grab(t):
+            page = self._fetch(t + "/", timeout=max(1.0, min(5.0, deadline - time.time())))
             hosts = []
-            # 「进入主站」链接优先，其次分类链接的域名
             for m in re.finditer(r'href="(https?://[^"/]+)(?:/[^"]*)?"[^>]*>(.*?)</a>', page, re.S):
                 host, txt = m.group(1), _clean(m.group(2))
-                if any(k in host for k in ("pages.dev", "github", "18sht.com", "t.me", "googletagmanager", "schema.org", "jiyunvpn")):
+                if any(k in host for k in ("pages.dev", "github", "gitlab", "18sht.com", "t.me",
+                                           "x.com", "twitter", "googletagmanager", "schema.org", "jiyunvpn")):
                     continue
                 if "进入主站" in txt:
                     hosts.insert(0, host)
                 elif host not in hosts:
                     hosts.append(host)
-            for host in hosts:
-                try:
-                    probe = self._fetch(host + "/video/", referer=t + "/", timeout=15)
-                    if "video-item" in probe or "/video/" in probe:
-                        self._host, self._host_ts = host, time.time()
-                        return host
-                except Exception:
-                    continue
-        for host in FALLBACK:
+            return hosts or None
+        # 三个中转并行抓、按 TRANSITS 顺序合并（先回来的中转未必给的是最新主站）
+        got = {}
+        def grab_into(i, t):
             try:
-                self._fetch(host + "/video/", timeout=15)
-                self._host, self._host_ts = host, time.time()
-                return host
+                got[i] = grab(t) or []
             except Exception:
-                continue
-        self._host = FALLBACK[0]; self._host_ts = time.time()
+                got[i] = []
+        ths = []
+        for i, t in enumerate(TRANSITS):
+            th = threading.Thread(target=grab_into, args=(i, t), daemon=True)
+            th.start()
+            if th.ident is not None:
+                ths.append(th)
+        if ths:
+            t0 = time.time()
+            while time.time() < deadline and any(th.is_alive() for th in ths):
+                if got.get(0):
+                    break  # 主中转已给出候选，不等慢中转（pages.dev 页有 5MB）
+                if any(got.get(i) for i in got) and time.time() - t0 > 3.5:
+                    break
+                time.sleep(0.05)
+        else:
+            for i, t in enumerate(TRANSITS):
+                grab_into(i, t)
+        hosts = []
+        for i in range(len(TRANSITS)):
+            for h in got.get(i) or []:
+                if h not in hosts:
+                    hosts.append(h)
+        cands = []
+        for h in hosts + FALLBACK:
+            if h not in cands:
+                cands.append(h)
+        def probe(host):
+            page = self._fetch(host + "/video/", timeout=max(1.0, min(5.0, deadline - time.time())))
+            return host if "video-item" in page else None  # 严判：真出卡片才算活，防误选外链域
+        host = self._race([lambda h=h: probe(h) for h in cands[:6]], deadline)
+        if host:
+            self._host, self._host_ts = host, time.time()
+            return host
+        self._host = cands[0] if cands else FALLBACK[0]
+        self._host_ts = time.time()
         return self._host
 
     def _get(self, path):
-        host = self._resolve_host()
+        deadline = time.time() + 12
+        host = self._resolve_host(deadline=deadline)
         try:
-            return self._fetch(host + path, referer=host + "/")
+            return self._fetch(host + path, referer=host + "/",
+                               timeout=max(1.0, min(8.0, deadline - time.time())))
         except Exception:
-            host = self._resolve_host(force=True)  # 域名可能已换，重新抓中转站再试
-            return self._fetch(host + path, referer=host + "/")
+            if deadline - time.time() < 3:
+                raise
+            host = self._resolve_host(force=True, deadline=deadline)  # 域名可能已换
+            return self._fetch(host + path, referer=host + "/",
+                               timeout=max(1.0, min(8.0, deadline - time.time())))
 
     def _parse_list(self, page):
         out, seen = [], set()
@@ -228,11 +293,19 @@ class Spider(_Base):
         return out
 
     def homeContent(self, filter=False):
-        page = self._get("/video/")
+        try:
+            lst = self._parse_list(self._get("/video/"))[:30]
+        except Exception as e:
+            lst = []
+            self._last_err = "%s: %s" % (type(e).__name__, str(e)[:60])
         return {"class": [{"type_id": c[0], "type_name": c[1]} for c in CATS],
-                "list": self._parse_list(page)[:30]}
+                "list": lst or [self._diag(self._last_err)]}
     def homeVideoContent(self):
-        return {"list": self._parse_list(self._get("/video/"))[:30]}
+        try:
+            lst = self._parse_list(self._get("/video/"))[:30]
+        except Exception:
+            lst = []
+        return {"list": lst or [self._diag(self._last_err)]}
 
     def categoryContent(self, tid, pg, filter=False, extend=None):
         base = CAT_PATH.get(str(tid), "/video/")
@@ -242,8 +315,12 @@ class Spider(_Base):
             items = self._parse_list(self._get(path))
             if str(tid) == "moviesets":
                 items = [i for i in items if i["vod_id"].startswith("/moviesets/")]
-        except Exception:
+        except Exception as e:
             items = []
+            self._last_err = "%s: %s" % (type(e).__name__, str(e)[:60])
+        if not items and pg == 1:
+            items = [self._diag(self._last_err)]
+            return {"page": pg, "pagecount": pg, "limit": 1, "total": 1, "list": items}
         return {"page": pg, "pagecount": pg + 1 if items else pg,
                 "limit": len(items), "total": 9999, "list": items}
 
@@ -251,9 +328,19 @@ class Spider(_Base):
         out = []
         for vid in ids:
             path = str(vid)
+            if path.startswith("diag@"):
+                v = self._diag(); v["vod_play_from"] = "诊断"
+                v["vod_play_url"] = "提示$" + (self._host or FALLBACK[0]) + "/"
+                out.append(v); continue
             if not path.startswith("/"):
                 path = "/" + path
-            page = self._get(path)
+            try:
+                page = self._get(path)
+            except Exception as e:
+                v = self._diag("%s: %s" % (type(e).__name__, str(e)[:60]))
+                v["vod_id"] = path; v["vod_play_from"] = "诊断"
+                v["vod_play_url"] = "提示$" + (self._host or FALLBACK[0]) + "/"
+                out.append(v); continue
             title = re.search(r"<title>([^<]+)</title>", page)
             name = _clean(title.group(1)).split(" - ")[0].strip() if title else path
             pic_m = re.search(r'og:image" content="([^"]+)"', page)
@@ -316,6 +403,9 @@ class Spider(_Base):
         path = "/video/search/%s/" % urllib.parse.quote(str(key))
         try:
             items = self._parse_list(self._get(path))
-        except Exception:
+        except Exception as e:
             items = []
+            self._last_err = "%s: %s" % (type(e).__name__, str(e)[:60])
+        if not items:
+            items = [self._diag("没搜到「%s」，也可能是站点没返回。%s" % (key, self._last_err))]
         return {"list": items, "page": 1, "pagecount": 1, "limit": len(items), "total": len(items)}

@@ -259,7 +259,7 @@ def _format_poster(pic, host, proxy_base=""):
     if not pic:
         return ""
     if proxy_base:
-        return "%s&type=img&url=%s" % (proxy_base, urllib.parse.quote(pic))
+        return "%s&type=img&url=%s&f=cover.jpg" % (proxy_base, urllib.parse.quote(pic))
     return "%s@Referer=%s@User-Agent=%s" % (pic, host + "/", urllib.parse.quote(_UA))
 
 
@@ -421,9 +421,10 @@ def _build_content(detail, host, rel_names=None):
 
 
 def _decode_player(html_text):
-    m = re.search(r'var player_data=(\{[^<]*\})\s*</script>', html_text)
+    m = re.search(r'var player_(?:data|aaaa)=(\{[^<]*\})\s*;?\s*</script>', html_text or "")
     if not m:
-        return ""
+        mm = re.search(r'https?://[^\s"\'<>]+\.m3u8[^\s"\'<>]*', (html_text or "").replace("\\/", "/"))
+        return mm.group(0) if mm else ""
     try:
         pd = json.loads(m.group(1))
     except Exception:
@@ -541,13 +542,17 @@ class Spider(BaseSpider):
         if referer:
             headers["Referer"] = referer
         last_err = None
+        deadline = _time.time() + 11  # 两次重试共享总时限，不叠乘
         for _ in range(2):
+            remain_ms = int((deadline - _time.time()) * 1000)
+            if remain_ms < 1200:
+                break
             try:
                 resp = self.net.req(
                     url,
                     {
                         "headers": headers,
-                        "timeout": TIMEOUT_MS,
+                        "timeout": max(1000, min(TIMEOUT_MS, remain_ms)),
                         "buffer": 3,
                     }
                 )
@@ -592,14 +597,20 @@ class Spider(BaseSpider):
             base = ""
         return base if isinstance(base, str) else ""
 
+    def _diag(self, why=""):
+        return {"vod_id": "diag@huadu", "vod_name": "⚠️ 暂无内容（点开看原因）", "vod_pic": "",
+                "vod_remarks": "诊断",
+                "vod_content": "花都影视没返回数据。%s 常见原因：移动网络打不开 %s、站点临时故障。"
+                               "换网络/挂 VPN 后重试；一直不行说明域名已轮换，需更新源。" % (why, self.site_url)}
+
     def homeVideoContent(self):
         html = self._fetch_or_none(self.site_url + "/")
         if html is None:
-            return {"list": []}
+            return {"list": [self._diag()]}
         cards = _parse_cards(html, self.site_url, self._proxy_base())
         for c in cards:
             c["vod_name"] = c["vod_name"] or c["vod_id"]
-        return {"list": cards}
+        return {"list": cards or [self._diag("首页打开了但没解析到卡片，站点结构可能变了。")]}
 
     def categoryContent(self, tid, pg, filter, extend):
         try:
@@ -629,11 +640,14 @@ class Spider(BaseSpider):
             url = self.site_url + "/vodshow/%s--------%d---.html" % (slug, page)
         html = self._fetch_or_none(url)
         if html is None:
-            return {"list": [], "page": page, "pagecount": page, "limit": 20, "total": 0}
+            lst = [self._diag()] if page == 1 else []
+            return {"list": lst, "page": page, "pagecount": page, "limit": 20, "total": len(lst)}
         cards = _parse_cards(html, self.site_url, self._proxy_base())
         pagecount = _parse_last_page(html) or page
         if not cards:
             pagecount = page
+            if page == 1:
+                cards = [self._diag("列表页打开了但没解析到卡片，站点结构可能变了。")]
         if pagecount < 1:
             pagecount = 1
         return {"list": cards, "page": page, "pagecount": pagecount, "limit": 20, "total": 0}
@@ -655,11 +669,14 @@ class Spider(BaseSpider):
             url = self.site_url + "/vodsearch/" + eq + "----------" + str(page) + "---.html"
         html = self._fetch_or_none(url)
         if html is None:
-            return {"list": [], "page": page, "pagecount": page, "limit": 20, "total": 0}
+            lst = [self._diag()] if page == 1 else []
+            return {"list": lst, "page": page, "pagecount": page, "limit": 20, "total": len(lst)}
         cards = _parse_cards(html, self.site_url, self._proxy_base())
         pagecount = _parse_search_last_page(html) or page
         if not cards:
             pagecount = page
+            if page == 1:
+                cards = [self._diag("没搜到「%s」，也可能是站点没返回。" % q)]
         if pagecount < 1:
             pagecount = 1
         return {"list": cards, "page": page, "pagecount": pagecount, "limit": 20, "total": 0}
@@ -715,22 +732,22 @@ class Spider(BaseSpider):
         return {"list": [vod]}
 
     def detailContent(self, ids):
-        if not ids:
-            return {"list": []}
+        if not ids or str(ids[0]).startswith("diag@"):
+            v = self._diag(); v["vod_play_from"] = "诊断"
+            v["vod_play_url"] = "提示$" + self.site_url + "/"
+            return {"list": [v]}
         responses = []
         for video_id in ids:
             try:
                 response = self._detail(video_id)
             except Exception as e:
-                return {
-                    "list": [],
-                    "msg": str(e) or "视频不存在或已删除"
-                }
+                v = self._diag(str(e) or "视频不存在或已删除"); v["vod_id"] = str(video_id)
+                v["vod_play_from"] = "诊断"; v["vod_play_url"] = "提示$" + self.site_url + "/"
+                return {"list": [v], "msg": str(e) or "视频不存在或已删除"}
             if not response.get("list"):
-                return {
-                    "list": [],
-                    "msg": response.get("msg") or "视频不存在或已删除"
-                }
+                v = self._diag(response.get("msg") or "视频不存在或已删除"); v["vod_id"] = str(video_id)
+                v["vod_play_from"] = "诊断"; v["vod_play_url"] = "提示$" + self.site_url + "/"
+                return {"list": [v], "msg": response.get("msg") or "视频不存在或已删除"}
             responses.append(response)
         merged = []
         for response in responses:
@@ -743,7 +760,9 @@ class Spider(BaseSpider):
     def playerContent(self, flag, id, vipFlags):
         if not isinstance(vipFlags, list):
             vipFlags = []
-        ep = str(id or "")
+        ep = str(id or "").split("$$$")[0].split("#")[0]
+        if "$" in ep and not ep.startswith("http"):
+            ep = ep.rsplit("$", 1)[-1]
         if ep.startswith("http://") or ep.startswith("https://"):
             play_url = ep
         elif ep.startswith("/"):
@@ -753,10 +772,12 @@ class Spider(BaseSpider):
         try:
             html = self._http_text(play_url, self.site_url + "/")
         except Exception:
-            return {"parse": 0, "msg": "请求失败"}
+            return {"parse": 1, "url": play_url, "msg": "直取失败，转嗅探",
+                    "header": {"Referer": self.site_url + "/", "User-Agent": _UA}}
         media = _decode_player(html)
         if not media or not media.startswith("http"):
-            return {"parse": 0, "msg": "未找到可播放地址"}
+            return {"parse": 1, "url": play_url, "msg": "未解析到直链，转嗅探",
+                    "header": {"Referer": self.site_url + "/", "User-Agent": _UA}}
         header = {"Referer": play_url, "User-Agent": _UA, "Origin": self.site_url}
         result = {
             "parse": 0,

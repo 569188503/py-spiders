@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import sys, re, json, base64, threading, time, random
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 import requests, urllib3
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
@@ -32,42 +33,19 @@ class Spider(BaseSpider):
         {'type_id':'21','type_name':'欧美高清'},{'type_id':'22','type_name':'动漫剧情'}
     ]
 
+    BUDGET = 11.0
     def __init__(self):
         super().__init__()
-        self._debug = True
+        self._debug = False
         self._categories_cache = list(self.DEFAULT_CATEGORIES)
-        self.host = self._detect_working_host()
-        self._log(f'当前域名: {self.host}')
+        # 构造/init 零网络：原先 __init__ 串行探 5 域名x(首页+内页)8s，
+        # VM 实测 ctor 31.7s，手机上打开源就转圈。域名在首次请求时并行竞速选出。
+        self.host = self.HOSTS[0]
+        self._host_ok = False
+        self._diag = ""
 
     def _log(self, msg):
         if self._debug: print(f'[hsck] {msg}')
-
-    def _detect_working_host(self):
-        """探测可用域名，优先找能正常访问内页（不跨域301）的站点"""
-        for host in self.HOSTS:
-            try:
-                # 先测首页
-                r = self.session.get(host, timeout=8, verify=False, allow_redirects=True)
-                if r.status_code == 200 and len(r.text) > 2000:
-                    final_host = r.url.rstrip('/')
-                    # 再测一个内页，看是否会被重定向到首页（壳站特征）
-                    test_url = f'{final_host}/vodtype/1-1.html'
-                    r2 = self.session.get(test_url, timeout=8, verify=False, allow_redirects=True)
-                    # 如果内页最终URL变成纯域名（路径丢失），说明是壳站，跳过
-                    if r2.url.rstrip('/').endswith(('.com', '.xyz', '.net', '.us', '.cc')) and urlparse(r2.url).path in ('', '/'):
-                        self._log(f'探测到壳站(内页301丢路径): {host} -> {r2.url}')
-                        continue
-                    if len(r2.text) > 2000:
-                        self.host = final_host
-                        self._log(f'探测成功: {final_host} (首页:{len(r.text)}, 分类页:{len(r2.text)})')
-                        return final_host
-                    else:
-                        self._log(f'探测失败(分类页内容短): {final_host}')
-                else:
-                    self._log(f'探测失败(首页异常): {host}')
-            except Exception as e:
-                self._log(f'探测失败: {host} - {e}')
-        return self.HOSTS[0]
 
     def getName(self): return 'hsck'
     def isVideoFormat(self, url): return '.m3u8' in url or '.mp4' in url or '.ts' in url or url.startswith('magnet:')
@@ -80,7 +58,7 @@ class Spider(BaseSpider):
                 url = p.get('url', '')
                 if not url or not url.startswith('http'):
                     return [404, 'text/plain', '']
-                r = self.session.get(url, headers={'User-Agent': 'Mozilla/5.0', 'Referer': self.host + '/'}, timeout=15, verify=False)
+                r = self.session.get(url, headers={'User-Agent': 'Mozilla/5.0', 'Referer': self.host + '/'}, timeout=8, verify=False)
                 if r.status_code == 200 and r.content:
                     ct = r.headers.get('Content-Type', 'image/jpeg')
                     if 'image' not in ct:
@@ -92,12 +70,10 @@ class Spider(BaseSpider):
 
     def init(self, extend=''):
         self.session.verify = False
-        self.session.headers.update(self._get_headers())
-        text = self._fetch(self.host + '/')
-        if text and len(text) > 2000:
-            self._update_categories(text)
-        else:
-            self._log('首页加载失败或内容太短，使用默认分类')
+        try:
+            self.session.headers.update(self._get_headers())
+        except Exception:
+            pass
 
     def _get_headers(self, referer=None):
         return {
@@ -114,52 +90,96 @@ class Spider(BaseSpider):
         except Exception:
             base = ''
         if base:
-            return base + '&do=py&type=hsck_cover&url=' + quote(url, safe='')
+            return base + '&do=py&type=hsck_cover&f=cover.jpg&url=' + quote(url, safe='')
         return url
 
-    def _fetch(self, url, referer=None, retries=3):
-        if not url.startswith('http'): url = urljoin(self.host, url)
-        for attempt in range(retries):
+    def _fetch_one(self, host, path, referer, deadline, session=None):
+        """单域名抓取；成功 (text, final_host, session)，失败 (None, note, None)。
+        壳站/换域名：请求内页被 301 到新域名首页(丢路径)时，在新域名上重试原路径
+        (原串行探活就是这么找到活域名的)；重试仍丢路径才判壳站。"""
+        sess = session or requests.Session()
+        cur_host = host
+        for hop in range(2):
+            left = deadline - time.time()
+            if left <= 0.3:
+                return None, '%s:超时' % urlparse(cur_host).netloc, None
             try:
-                headers = self._get_headers(referer or self.host + '/')
-                r = self.session.get(url, headers=headers, timeout=15, verify=False)
-                # 【修复】检测是否被重定向到不同域名（壳站跳转）
-                final_url = r.url
-                parsed_final = urlparse(final_url)
-                parsed_req = urlparse(url)
-                if parsed_final.netloc != parsed_req.netloc:
-                    # 域名变了，更新host
-                    new_host = f'{parsed_final.scheme}://{parsed_final.netloc}'
-                    self._log(f'检测到域名跳转: {parsed_req.netloc} -> {parsed_final.netloc}')
-                    self.host = new_host
-                    # 如果路径被丢了（变成首页），重新请求一次正确的内页
-                    if parsed_final.path in ('', '/'):
-                        corrected_url = urljoin(new_host, parsed_req.path + ('?' + parsed_req.query if parsed_req.query else ''))
-                        self._log(f'路径丢失，修正URL: {corrected_url}')
-                        r = self.session.get(corrected_url, headers=self._get_headers(referer or new_host + '/'), timeout=15, verify=False)
-                        final_url = r.url
-                if r.status_code == 200 and len(r.text) > 1000:
-                    r.encoding = 'utf-8'
-                    self._log(f'请求成功: {url} -> {final_url} (长度:{len(r.text)})')
-                    return r.text
-                else:
-                    self._log(f'请求内容过短: {url} 长度:{len(r.text) if r.text else 0}')
+                r = sess.get(cur_host + path,
+                             headers=self._get_headers(referer or cur_host + '/'),
+                             timeout=min(6.0, left), verify=False)
             except Exception as e:
-                self._log(f'请求失败 [{attempt+1}]: {url} - {e}')
-            time.sleep(1)
-        # 备用域名切换
-        for h in self.HOSTS:
-            if h == self.host: continue
+                return None, '%s:%s' % (urlparse(cur_host).netloc, type(e).__name__), None
+            final = urlparse(r.url)
+            if path not in ('', '/') and final.path in ('', '/'):
+                new_host = '%s://%s' % (final.scheme, final.netloc)
+                if hop == 0 and new_host != cur_host:
+                    cur_host = new_host
+                    continue
+                return None, '%s:壳站丢路径' % urlparse(cur_host).netloc, None
+            if r.status_code == 200 and len(r.text or '') > 1000:
+                r.encoding = 'utf-8'
+                return r.text, '%s://%s' % (final.scheme, final.netloc), sess
+            return None, '%s:%s/%d字' % (urlparse(cur_host).netloc, r.status_code, len(r.text or '')), None
+        return None, '%s:壳站丢路径' % urlparse(cur_host).netloc, None
+
+    def _fetch(self, url, referer=None, retries=3, deadline=None):
+        """总时限封顶：先试已知好域名(保 session cookie)，不通再五域名并行竞速。
+        原先 retries=3x15s+逐个备用域名15s，最坏一百多秒。"""
+        if deadline is None:
+            deadline = time.time() + self.BUDGET
+        parsed = urlparse(url if url.startswith('http') else urljoin(self.host, url))
+        path = parsed.path + (('?' + parsed.query) if parsed.query else '')
+        notes = []
+        if self._host_ok:
+            left = deadline - time.time()
+            if left > 0.5:
+                text, host_or_note, sess = self._fetch_one(
+                    self.host, path, referer, min(deadline, time.time() + 5.0),
+                    session=self.session)
+                if text:
+                    self.host = host_or_note
+                    return text
+                notes.append(host_or_note)
+                self._host_ok = False
+        left = deadline - time.time()
+        if left <= 0.5:
+            self._diag = ' '.join(notes) + ' 超时'
+            return ''
+        hosts = [self.host] + [h for h in self.HOSTS if h != self.host]
+        ex = ThreadPoolExecutor(max_workers=len(hosts))
+        try:
+            pending = {ex.submit(self._fetch_one, h, path, referer, deadline)
+                       for h in hosts}
+            while pending:
+                left = deadline - time.time()
+                if left <= 0:
+                    break
+                done, pending = wait(pending, timeout=left, return_when=FIRST_COMPLETED)
+                if not done:
+                    break
+                for f in done:
+                    try:
+                        text, host_or_note, sess = f.result()
+                    except Exception:
+                        continue
+                    if text:
+                        self.host = host_or_note
+                        self.session = sess
+                        self._host_ok = True
+                        self._log(f'竞速胜出: {self.host}')
+                        return text
+                    notes.append(host_or_note)
+        finally:
             try:
-                new_url = urljoin(h, urlparse(url).path + ('?'+urlparse(url).query if urlparse(url).query else ''))
-                r = self.session.get(new_url, headers=self._get_headers(referer or h+'/'), timeout=15)
-                if r.status_code == 200 and len(r.text) > 1000:
-                    self.host = h
-                    r.encoding = 'utf-8'
-                    self._log(f'切换域名成功: {h} -> 长度:{len(r.text)}')
-                    return r.text
-            except: pass
+                ex.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                ex.shutdown(wait=False)
+        self._diag = ' '.join(notes)
         return ''
+
+    def _diag_card(self, what):
+        return [{'vod_id': 'diag', 'vod_name': '黄色仓库 诊断', 'vod_pic': '',
+                 'vod_remarks': (what + ' ' + self._diag)[:90]}]
 
     @staticmethod
     def _decode_b64(s):
@@ -240,49 +260,68 @@ class Spider(BaseSpider):
         self._log(f'解析到 {len(items)} 个视频')
         return items
 
-    def _get_list(self, tid, page):
+    def _get_list(self, tid, page, deadline=None):
         url = f'{self.host}/vodtype/{tid}-{page}.html'
-        html = self._fetch(url, referer=f'{self.host}/vodtype/{tid}-1.html')
-        return self._parse_list(html) if html else []
+        html = self._fetch(url, referer=f'{self.host}/vodtype/{tid}-1.html', deadline=deadline)
+        if html:
+            try:
+                self._update_categories(html)
+            except Exception:
+                pass
+            return self._parse_list(html)
+        return []
 
     # ===== 首页/分类 =====
     def homeContent(self, filter):
-        text = self._fetch(self.host + '/')
-        if text and len(text) > 2000:
-            self._update_categories(text)
+        deadline = time.time() + self.BUDGET
         cats = self._categories_cache
-        items = self._get_list(cats[0]['type_id'], 1) if cats else []
-        return {'class': cats, 'filters': {}, 'type': '影视', 'list': items, 'page': 1, 'pagecount': 1, 'limit': len(items), 'total': len(items)}
+        items = self._get_list(cats[0]['type_id'], 1, deadline=deadline) if cats else []
+        if not items:
+            items = self._diag_card('首页列表失败')
+        return {'class': self._categories_cache, 'filters': {}, 'type': '影视', 'list': items, 'page': 1, 'pagecount': 1, 'limit': len(items), 'total': len(items)}
 
     def homeVideoContent(self):
         if self._categories_cache:
-            return {'list': self._get_list(self._categories_cache[0]['type_id'], 1)}
-        return {'list': []}
+            items = self._get_list(self._categories_cache[0]['type_id'], 1)
+            return {'list': items or self._diag_card('首页列表失败')}
+        return {'list': self._diag_card('无分类')}
 
     def categoryContent(self, tid, pg, filter, extend):
         page = int(pg) if pg else 1
+        if str(tid) == 'diag':
+            return {'list': self._diag_card('诊断'), 'page': 1, 'pagecount': 1, 'limit': 1, 'total': 1}
         items = self._get_list(tid, page)
-        return {'list': items, 'page': page, 'pagecount': page + 1, 'limit': len(items), 'total': page + 1}
+        if not items:
+            if page > 1:
+                return {'list': [], 'page': page, 'pagecount': page, 'limit': 40, 'total': (page - 1) * 40}
+            return {'list': self._diag_card('列表失败/无内容'), 'page': 1, 'pagecount': 1, 'limit': 1, 'total': 1}
+        pagecount = page + 1 if len(items) >= 30 else page
+        return {'list': items, 'page': page, 'pagecount': pagecount, 'limit': len(items), 'total': pagecount * 40}
 
     # ===== 详情 =====
     def detailContent(self, ids):
         vid = str(ids[0] if isinstance(ids, list) else ids)
+        if vid == 'diag':
+            return {'list': [{'vod_id': 'diag', 'vod_name': '黄色仓库 诊断', 'vod_pic': '',
+                              'vod_play_from': '说明', 'vod_play_url': '诊断$diag',
+                              'vod_content': self._diag or '域名/列表请求失败，稍后重试或挂VPN再试'}]}
         detail = self._fetch_detail(vid)
         if not detail:
             detail = {'vod_id': vid, 'vod_name': f'视频_{vid}', 'vod_pic': '',
                       'vod_play_from': '在线播放', 'vod_play_url': f'线路1${self.host}/v5/{vid}-1-1.html',
-                      'vod_content': ''}
+                      'vod_remarks': '详情失败 ' + self._diag, 'vod_content': '详情页抓取失败：' + self._diag}
         else:
             if not detail.get('vod_name'):
                 detail['vod_name'] = f'视频_{vid}'
         return {'list': [detail]}
 
     def _fetch_detail(self, vid):
+        deadline = time.time() + self.BUDGET
         url = f'{self.host}/v5/{vid}-1-1.html'
-        html = self._fetch(url, referer=self.host)
-        if not html:
+        html = self._fetch(url, referer=self.host, deadline=deadline)
+        if not html and deadline - time.time() > 1:
             url = f'{self.host}/voddetail/{vid}.html'
-            html = self._fetch(url, referer=self.host)
+            html = self._fetch(url, referer=self.host, deadline=deadline)
         return self._parse_detail(html, vid) if html else None
 
     def _parse_detail(self, html, vid):
@@ -348,6 +387,9 @@ class Spider(BaseSpider):
 
     # ===== 播放器 =====
     def playerContent(self, flag, id, vipFlags=None):
+        deadline = time.time() + self.BUDGET
+        if str(id) == 'diag' or not id:
+            return {'parse': 0, 'url': '', 'msg': '诊断：' + self._diag}
         self._log(f'playerContent: id={id[:120] if len(id) > 120 else id}')
         if '.m3u8' in id or '.mp4' in id:
             return {'parse': 0, 'url': id, 'header': {'User-Agent': 'Mozilla/5.0', 'Referer': self.host}}
@@ -355,12 +397,12 @@ class Spider(BaseSpider):
         detail_url = id
         html = ''
         if id.startswith(self.host):
-            html = self._fetch(id, referer=self.host)
+            html = self._fetch(id, referer=self.host, deadline=deadline)
         elif 'aid=' not in id:
             vid_match = re.search(r'/(\d+)-1-1\.html', id)
             if vid_match:
                 detail_url = f'{self.host}/v5/{vid_match.group(1)}-1-1.html'
-                html = self._fetch(detail_url, referer=self.host)
+                html = self._fetch(detail_url, referer=self.host, deadline=deadline)
 
         if html:
             m = re.search(r'["\'](https?://[^\s"\'<>]+\.(?:m3u8|mp4)[^\s"\'<>]*)["\']', html)
@@ -416,9 +458,11 @@ class Spider(BaseSpider):
                 'Origin': self.host,
             })
             for retry in range(3):
+                if deadline - time.time() <= 0.5:
+                    break
                 try:
                     self._log(f'请求 count.php (重试{retry}): id={aid}, sid={asid}, nid={anid}')
-                    r = self.session.post(count_url, data=data, headers=headers, timeout=15)
+                    r = self.session.post(count_url, data=data, headers=headers, timeout=max(0.5, deadline - time.time()))
                     self._log(f'count.php 响应: {r.status_code}, 内容: {r.text[:200]}')
                     if r.status_code == 200:
                         try:
@@ -442,7 +486,8 @@ class Spider(BaseSpider):
                             self._log(f'count.php 返回错误: {resp}')
                 except Exception as e:
                     self._log(f'count.php 请求失败: {e}')
-                time.sleep(1)
+                if deadline - time.time() > 2:
+                    time.sleep(0.5)
 
         if html:
             all_urls = re.findall(r'(https?://[^\s"\'<>]+\.(?:m3u8|mp4|ts)[^\s"\'<>]*)', html)
@@ -470,4 +515,9 @@ class Spider(BaseSpider):
         url = f'{self.host}/vodsearch/{quote(key)}----------{page}---.html'
         html = self._fetch(url, referer=self.host)
         items = self._parse_list(html) if html else []
-        return {'list': items, 'page': page, 'pagecount': page+1, 'limit': len(items), 'total': len(items)}
+        if not items:
+            if page > 1:
+                return {'list': [], 'page': page, 'pagecount': page, 'limit': 40, 'total': (page - 1) * 40}
+            return {'list': self._diag_card('搜索无结果/失败'), 'page': 1, 'pagecount': 1, 'limit': 1, 'total': 1}
+        pagecount = page + 1 if len(items) >= 30 else page
+        return {'list': items, 'page': page, 'pagecount': pagecount, 'limit': len(items), 'total': pagecount * 40}

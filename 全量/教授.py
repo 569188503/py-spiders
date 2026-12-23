@@ -1,6 +1,7 @@
 #!/usr/bin/python
 # -*- coding: utf-8 -*-
 import json
+import time
 import re
 import requests
 import urllib3
@@ -53,7 +54,19 @@ class Spider(Spider):
             "O": "o", "V": "W", "J": "p", "f": "d", ":": "q", "{": "8", "W": "I",
             "j": "?", "n": "5", "s": "3", "|": "T", "A": "V", "D": "w", ";": "O"
         }
-        self._load_group()
+        self._dl = 0
+        self._group_tried = 0
+        # init 轻量: 域名竞速/group 拉取懒加载到首次业务调用
+
+    def _begin(self, budget=12, soft=False):
+        if soft and getattr(self, '_dl', 0) > time.time():
+            return
+        self._dl = time.time() + budget
+    def _remain(self):
+        dl = getattr(self, '_dl', 0)
+        return max(0.0, dl - time.time()) if dl else 12.0
+    def _diag(self, msg, pg=1):
+        return {'list': [{'vod_id': 'diagnostic', 'vod_name': '⚠ 教授 暂无内容/加载失败', 'vod_pic': '', 'vod_remarks': msg}], 'page': pg, 'pagecount': 1, 'limit': 1, 'total': 1}
 
     def isVideoFormat(self, url):
         return url.endswith(".m3u8") or url.endswith(".mp4") or ".m3u8" in url or ".mp4" in url
@@ -62,8 +75,9 @@ class Spider(Spider):
         return True
 
     def homeContent(self, filter):
+        self._begin(12)
         self._load_group()
-        data = self._json(self.host + "/index.json?" + self.t)
+        data = self._json_path("/index.json?" + self.t)
         idx = data.get("index_videos", {})
         vals = list(idx.values()) if isinstance(idx, dict) else idx if isinstance(idx, list) else []
         classes = []
@@ -79,30 +93,41 @@ class Spider(Spider):
                 videos += self._arr(x.get("videos"))
         if not videos and classes:
             videos = self._raw_category(classes[0]["type_id"], 1)
-        return {"class": classes, "filters": {}, "list": self._vods(videos[:self.page_size])}
+        lst = self._vods(videos[:self.page_size])
+        if not lst:
+            lst = self._diag("首页无返回：域名/网络异常，稍后重试或检查 VPN")["list"]
+        return {"class": classes, "filters": {}, "list": lst}
 
     def homeVideoContent(self):
         return []
 
     def categoryContent(self, tid, pg, filter, extend):
+        self._begin(12)
         if str(tid) in ["0", "1", "recommend", "tj"]:
-            return {"page": int(pg), "pagecount": 1, "limit": 0, "total": 0, "list": []}
-        data = self._json(self.host + "/type/" + str(tid) + "_" + str(pg) + ".json?" + self.t)
+            return self._diag("该分类无内容，请选其他分类", int(pg)) if int(pg) <= 1 else {"page": int(pg), "pagecount": int(pg), "limit": 0, "total": 0, "list": []}
+        self._load_group()
+        data = self._json_path("/type/" + str(tid) + "_" + str(pg) + ".json?" + self.t)
         box = data.get("data", data) if isinstance(data, dict) else {}
         arr = self._arr(box.get("videos") or box.get("list") or box.get("data"))
         pc = int(box.get("page_count") or box.get("pagecount") or 999)
+        if not arr and int(pg) <= 1:
+            return self._diag("分类无返回：域名/网络异常，稍后重试或检查 VPN", int(pg))
         return {
             "page": int(pg),
-            "pagecount": pc,
+            "pagecount": pc if arr else int(pg),
             "limit": len(arr[:self.page_size]),
             "total": pc * len(arr) if arr else 0,
             "list": self._vods(arr[:self.page_size])
         }
 
     def detailContent(self, ids):
+        self._begin(12)
+        self._load_group()
         vid = str(ids[0])
-        data = self._json(self.host + "/video/" + vid + ".json?" + self.t)
+        data = self._json_path("/video/" + vid + ".json?" + self.t)
         v = data.get("video", data) if isinstance(data, dict) else {}
+        if not v or not (v.get("title") or v.get("name")):
+            return self._diag("详情无返回：域名/网络异常，稍后重试")
         sid = str(v.get("serial_number") or vid)
         name = self._dec(v.get("title") or v.get("name") or vid)
         remarks = str(v.get("date") or v.get("second") or "")
@@ -130,12 +155,17 @@ class Spider(Spider):
         return self.searchContentPage(key, quick, pg)
 
     def searchContentPage(self, key, quick, pg):
-        data = self._json(self.host + "/search.json?search=" + quote(key) + "&page=" + str(pg))
+        self._begin(12)
+        self._load_group()
+        data = self._json_path("/search.json?search=" + quote(key) + "&page=" + str(pg))
         box = data.get("data", data) if isinstance(data, dict) else data
         arr = self._arr(box.get("videos") or box.get("list") or box.get("data") if isinstance(box, dict) else box)
-        return {"page": int(pg), "pagecount": 999, "limit": len(arr[:self.page_size]), "total": 999999, "list": self._vods(arr[:self.page_size])}
+        if not arr and int(pg) <= 1:
+            return self._diag("未找到「%s」或搜索无返回：换词或稍后重试" % key, int(pg))
+        return {"page": int(pg), "pagecount": 999 if arr else int(pg), "limit": len(arr[:self.page_size]), "total": 999999, "list": self._vods(arr[:self.page_size])}
 
     def playerContent(self, flag, id, vipFlags):
+        self._begin(12)
         self._load_group()
         sid = str(id).strip()
 
@@ -150,7 +180,7 @@ class Spider(Spider):
         })
 
         try:
-            data = self._json(self.host + "/video/" + sid + ".json?" + self.t)
+            data = self._json_path("/video/" + sid + ".json?" + self.t)
             v = data.get("video", data) if isinstance(data, dict) else {}
             real_url = (v.get("play_url") or 
                        v.get("m3u8") or 
@@ -184,17 +214,30 @@ class Spider(Spider):
             "/{sid}/index.m3u8",
         ]
 
-        for domain in domains:
-            for pattern in url_patterns:
-                url = domain + pattern.replace("{sid}", sid) + "?" + self.t
+        # 域名×路径并行竞速 HEAD, 第一个 200 胜出 (原串行最坏 18×5s)
+        cands = [d + pat.replace("{sid}", sid) + "?" + self.t
+                 for d in domains for pat in url_patterns]
+        def _head(u):
+            try:
+                r = self.s.head(u, headers=play_headers, timeout=min(4, max(1, self._remain())),
+                                verify=False, allow_redirects=True)
+                return u if r.status_code in (200, 206, 301, 302, 307, 308) else ""
+            except Exception:
+                return ""
+        ex = ThreadPoolExecutor(max_workers=8)
+        try:
+            futs = [ex.submit(_head, u) for u in cands]
+            for fut in as_completed(futs, timeout=max(1, self._remain())):
                 try:
-                    # 用HEAD请求快速验证URL是否可用
-                    r = self.s.head(url, headers=play_headers, timeout=5, verify=False, allow_redirects=True)
-                    if r.status_code in [200, 301, 302, 307, 308]:
-                        # 如果可用，直接返回
-                        return {"parse": 0, "playUrl": "", "url": url, "header": play_headers}
+                    u = fut.result()
                 except Exception:
-                    continue
+                    u = ""
+                if u:
+                    return {"parse": 0, "playUrl": "", "url": u, "header": play_headers}
+        except Exception:
+            pass
+        finally:
+            ex.shutdown(wait=False)
 
         default_domain = domains[0] if domains else "https://jsqp.wcyqdfy.com"
         default_url = default_domain + "/m3u8/" + sid + "/index_domain.m3u8?" + self.t
@@ -212,6 +255,8 @@ class Spider(Spider):
             return [404, "text/plain", ""]
         try:
             r = requests.get(url, headers=self.headers, timeout=8, verify=False)
+            if r.status_code != 200 or not r.content:
+                return [502, 'text/plain', b'cover fetch failed']
             b = bytes([x ^ 0x88 for x in r.content])
             mime = "image/jpeg"
             if b[:8].startswith(b"\x89PNG"):
@@ -223,43 +268,75 @@ class Spider(Spider):
             return [500, "text/plain", ""]
 
     def _raw_category(self, tid, pg):
-        data = self._json(self.host + "/type/" + str(tid) + "_" + str(pg) + ".json?" + self.t)
+        data = self._json_path("/type/" + str(tid) + "_" + str(pg) + ".json?" + self.t)
         box = data.get("data", data) if isinstance(data, dict) else {}
         return self._arr(box.get("videos") or box.get("list") or box.get("data"))
 
     def _load_group(self):
         if self.group:
             return
-        for h in self.hosts:
-            try:
-                g = self._json(h + "/data.json?0571")
-                if isinstance(g, dict) and g:
-                    self.group = g
-                    self.host = h
-                    self.css = str(self.group.get("css_domain") or self.host).rstrip("/")
-                    self.path = str(self.group.get("path") or "").strip("/")
-                    self.domain = str(self.group.get("novel_domain") or self.group.get("index_domain") or self.host).strip("/")
-                    # 更新headers中的Referer
-                    self.headers["Referer"] = self.host + "/"
-                    self.s.headers.update(self.headers)
-                    return
-            except Exception:
-                continue
+        if time.time() - getattr(self, "_group_tried", 0) < 60 and getattr(self, "_group_tried", 0):
+            return  # 刚失败过, 别每张封面重试一遍
+        self._group_tried = time.time()
+        self._begin(12, soft=True)
+        def _try(h):
+            g = self._json(h + "/data.json?0571")
+            return (h, g) if isinstance(g, dict) and g else None
+        win = None
+        ex = ThreadPoolExecutor(max_workers=len(self.hosts))
+        try:
+            futs = [ex.submit(_try, h) for h in self.hosts]
+            for fut in as_completed(futs, timeout=max(1, self._remain())):
+                try:
+                    win = fut.result()
+                except Exception:
+                    win = None
+                if win:
+                    break
+        except Exception:
+            pass
+        finally:
+            ex.shutdown(wait=False)
+        if win:
+            h, g = win
+            self.group = g
+            self.host = h
+            self.css = str(self.group.get("css_domain") or self.host).rstrip("/")
+            self.path = str(self.group.get("path") or "").strip("/")
+            self.domain = str(self.group.get("novel_domain") or self.group.get("index_domain") or self.host).strip("/")
+            self.headers["Referer"] = self.host + "/"
+            self.s.headers.update(self.headers)
+            return
         self.group = {}
+
+    def _json_path(self, path):
+        """主域名优先; 空响应时其余候选域名并行竞速同一路径, 真实 JSON 胜出并记住。"""
+        data = self._json(self.host + path)
+        if data:
+            return data
+        alts = [h for h in self.hosts if h != self.host]
+        if not alts or self._remain() < 1:
+            return {}
+        ex = ThreadPoolExecutor(max_workers=len(alts))
+        try:
+            futs = {ex.submit(self._json, h + path): h for h in alts}
+            for fut in as_completed(futs, timeout=max(1, self._remain())):
+                try:
+                    d = fut.result()
+                except Exception:
+                    d = {}
+                if d:
+                    self.host = futs[fut]
+                    return d
+        except Exception:
+            pass
+        finally:
+            ex.shutdown(wait=False)
+        return {}
 
     def _vods(self, arr):
         arr = [x for x in arr if isinstance(x, dict)]
-        pics = {}
-        sids = [str(x.get("serial_number") or x.get("id") or "") for x in arr[:self.real_pic_count]]
-        with ThreadPoolExecutor(max_workers=self.workers) as ex:
-            fs = {ex.submit(self._img, sid): sid for sid in sids if sid}
-            for f in as_completed(fs):
-                sid = fs[f]
-                try:
-                    pics[sid] = f.result()
-                except Exception:
-                    pics[sid] = self._placeholder()
-        return [self._vod(x, pics) for x in arr]
+        return [self._vod(x) for x in arr]
 
     def _vod(self, x, pics=None):
         vid = str(x.get("id") or x.get("vod_id") or "")
@@ -281,7 +358,7 @@ class Spider(Spider):
         src = self._pic_url(sid)
         if not src:
             return self._placeholder()
-        url = self.getProxyUrl() + "&url=" + quote(src)
+        url = self.getProxyUrl() + "&url=" + quote(src) + "&f=cover.jpg"
         if len(self.img_cache) < 120:
             self.img_cache[sid] = url
         return url
@@ -334,7 +411,9 @@ class Spider(Spider):
 
     def _get(self, url):
         try:
-            r = self.s.get(url, timeout=8, verify=False)
+            r = self.s.get(url, timeout=min(8, max(1, self._remain())), verify=False)
+            if r.status_code != 200:
+                return ""
             r.encoding = "utf-8"
             return r.text
         except Exception:

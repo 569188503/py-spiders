@@ -53,6 +53,7 @@ import re
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 import uuid
 
 try:
@@ -65,7 +66,12 @@ try:
     from Crypto.Util.Padding import unpad
 except ImportError:  # 回退到 cryptography
     AES = None
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    except ImportError:
+        # 壳里两个库都没有也不能让整个源导入崩溃：TVBox 接口路径不用 AES，
+        # 只有 CLI 解官网配置(decrypt_conf)需要，到时再报错
+        Cipher = algorithms = modes = None
 
 # --------------------------------------------------------------------------
 # 常量
@@ -186,6 +192,8 @@ def decrypt_conf(b64_text: str, passphrase: bytes = CONF_PASSPHRASE) -> dict:
         raise ValueError("不是 CryptoJS OpenSSL 格式密文")
     salt, ct = data[8:16], data[16:]
     key, iv = _evp_bytes_to_key(passphrase, salt)
+    if AES is None and Cipher is None:
+        raise RuntimeError("缺少 pycryptodome/cryptography，无法解密官网配置")
     if AES is not None:
         pt = AES.new(key, AES.MODE_CBC, iv).decrypt(ct)
         pt = unpad(pt, 16)
@@ -283,6 +291,7 @@ class GuaziApi:
         self.token = token
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": UA_APP, "Accept": "*/*"})
+        self._good_host = None
 
     # ---------- HTTP ----------
     def _headers(self, with_token=True):
@@ -296,24 +305,91 @@ class GuaziApi:
             h["token"] = self.token
         return h
 
-    def _post_raw(self, path, data=None, with_token=True):
-        """带多主机/重试的 POST；返回 dict（含 code/msg/data）。"""
+    def _post_one(self, base, path, payload, with_token, timeout, session=None):
+        try:
+            r = (session or requests).post(base + path, json=payload,
+                              headers=dict(self._headers(with_token),
+                                           **{"User-Agent": UA_APP}),
+                              timeout=timeout)
+            try:
+                return base, r.json()
+            except ValueError:
+                return base, {"code": -1, "message": "非 JSON 响应",
+                              "raw": r.text[:300], "_http": r.status_code}
+        except Exception as e:
+            return base, {"code": -1, "message": "网络错误: %s" % type(e).__name__}
+
+    def _post_raw(self, path, data=None, with_token=True, deadline=None, race=True):
+        """多主机并行竞速(业务接口) + 总时限封顶，返回 dict。
+        原先 4主机x2重试x8s 串行最坏64s，登录三段叠乘最坏194s。
+        登录类请求 race=False 串行，避免多主机同时注册。"""
         if not path.startswith("/"):
             path = "/" + path
         payload = {} if data is None else data
+        if deadline is None:
+            deadline = time.time() + 11
+        if race and len(self.hosts) > 1:
+            left = deadline - time.time()
+            if left <= 0.5:
+                return {"code": -1, "message": "超时"}
+            # 已知好主机先走 session 复用连接(快路)，不通再竞速其余主机
+            if self._good_host in self.hosts:
+                _b, j = self._post_one(self._good_host, path, payload, with_token,
+                                       min(4.0, left), session=self.session)
+                if isinstance(j, dict) and j.get("code") == 200:
+                    return j
+                if isinstance(j, dict) and j.get("code") not in (-1, None):
+                    return j  # 业务错误(如401)换主机也一样，交给上层重登
+                self._good_host = None
+                left = deadline - time.time()
+                if left <= 0.5:
+                    return j
+            ex = ThreadPoolExecutor(max_workers=len(self.hosts))
+            errors = []
+            try:
+                pending = {ex.submit(self._post_one, b, path, payload,
+                                     with_token, min(self.timeout, left))
+                           for b in self.hosts}
+                while pending:
+                    left = deadline - time.time()
+                    if left <= 0:
+                        break
+                    done, pending = wait(pending, timeout=left,
+                                         return_when=FIRST_COMPLETED)
+                    if not done:
+                        break
+                    for f in done:
+                        try:
+                            base, j = f.result()
+                        except Exception:
+                            continue
+                        if isinstance(j, dict) and j.get("code") == 200:
+                            self._good_host = base
+                            if base in self.hosts:
+                                self.hosts.remove(base)
+                                self.hosts.insert(0, base)
+                            return j
+                        errors.append(j)
+            finally:
+                try:
+                    ex.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    ex.shutdown(wait=False)
+            return errors[0] if errors else {"code": -1, "message": "请求失败/超时"}
         last = None
         for base in self.hosts:
             for _ in range(self.retries):
-                try:
-                    r = self.session.post(base + path, json=payload,
-                                          headers=self._headers(with_token), timeout=self.timeout)
-                    try:
-                        return r.json()
-                    except ValueError:
-                        last = {"code": -1, "message": "非 JSON 响应", "raw": r.text[:300], "_http": r.status_code}
-                except Exception as e:  # 网络超时/断开 -> 换主机重试
-                    last = {"code": -1, "message": f"网络错误: {type(e).__name__}: {e}"}
-            # 换下一台主机
+                left = deadline - time.time()
+                if left <= 0.5:
+                    return last or {"code": -1, "message": "超时"}
+                _b, j = self._post_one(base, path, payload, with_token,
+                                       min(self.timeout, left))
+                if isinstance(j, dict) and j.get("code") == 200:
+                    return j
+                last = j
+                # 明确的业务错误(如用户不存在)不用重试同一主机
+                if isinstance(j, dict) and j.get("code") not in (-1, None):
+                    break
         return last or {"code": -1, "message": "请求失败"}
 
     # ---------- 设备号登录 ----------
@@ -345,24 +421,28 @@ class GuaziApi:
                 continue
         return {}
 
-    def login(self, uid: str = ""):
+    def login(self, uid: str = "", deadline=None):
         """设备号登录：老设备号直接 signIn；只有确实没注册过才 signUp。
         如果 signUp 被限流("注册过于频繁")，稍等后用同一设备号再 signIn 重试，绝不换新设备号刷注册。"""
         if not uid:
             uid = self.uid or str(self.read_auth().get("uid") or "") or self.stable_device_uid()
         body = {"phone_type": PHONE_TYPE, "uid": uid}
-        j = self._post_raw("/Authentication/Device/signIn", body, with_token=False)
+        if deadline is None:
+            deadline = time.time() + 11
+        j = self._post_raw("/Authentication/Device/signIn", body, with_token=False,
+                           deadline=deadline, race=False)
         data = (j or {}).get("data") or {}
         err = ""
         if not (j.get("code") == 200 and data.get("token")):
             err = f'{j.get("code")}:{j.get("msg")}'
             # 没注册过 -> 注册一次
-            j2 = self._post_raw("/Authentication/Device/signUp", body, with_token=False)
+            j2 = self._post_raw("/Authentication/Device/signUp", body, with_token=False, deadline=deadline, race=False)
             data = (j2 or {}).get("data") or {}
             if not data.get("token"):
                 # 可能已在别处注册成功 / 注册被限流：等 2 秒再用同一 uid 登录（不换 uid）
-                time.sleep(2.0)
-                j3 = self._post_raw("/Authentication/Device/signIn", body, with_token=False)
+                if deadline - time.time() > 4:
+                    time.sleep(2.0)
+                j3 = self._post_raw("/Authentication/Device/signIn", body, with_token=False, deadline=deadline, race=False)
                 data = (j3 or {}).get("data") or {}
                 j = j3 or j2
             else:
@@ -389,7 +469,7 @@ class GuaziApi:
                 continue
 
     @classmethod
-    def load(cls, path: str = "", **kw):
+    def load(cls, path: str = "", login_if_needed=True, **kw):
         """读本地缓存的登录态；没有则用固定的设备号登录（同一设备不会重复注册）。"""
         auth = {}
         if path:
@@ -402,40 +482,49 @@ class GuaziApi:
             auth = cls.read_auth()
         api = cls(token=auth.get("token", ""), uid=str(auth.get("uid", "") or ""),
                   app_user_id=str(auth.get("app_user_id", "")), **kw)
-        if not api.token or not api.uid:
+        if login_if_needed and (not api.token or not api.uid):
             api.login(api.uid)
         return api
 
     # ---------- 业务调用 ----------
-    def call(self, path: str, data=None, auto_reauth: bool = True):
-        j = self._post_raw(path, data)
-        # 登录态失效（code 401 / 请先登录）-> 用同一设备号重新 signIn 再试一次
-        if auto_reauth and isinstance(j, dict) and (j.get("code") == 401 or "请先登录" in str(j.get("msg", ""))):
+    def call(self, path, data=None, auto_reauth: bool = True, deadline=None):
+        if deadline is None:
+            deadline = time.time() + 11
+        if not self.token:
             try:
-                self.login(self.uid)
-                j = self._post_raw(path, data)
-            except Exception:
-                pass
+                self.login(self.uid, deadline=deadline)
+            except Exception as e:
+                return {"code": -1, "message": "登录失败: %s" % str(e)[:120]}
+        j = self._post_raw(path, data, deadline=deadline)
+        # 登录态失效（code 401 / 请先登录）-> 同一设备号重登再试一次(共用总时限)
+        if auto_reauth and isinstance(j, dict) and (j.get("code") == 401 or "请先登录" in str(j.get("msg", ""))):
+            if deadline - time.time() > 3:
+                try:
+                    self.login(self.uid, deadline=deadline)
+                    j = self._post_raw(path, data, deadline=deadline)
+                except Exception:
+                    pass
         return j
 
     # ---------- 视频接口封装 ----------
-    def category_list(self, pid: int = 1):
-        return self.call("/Index/CategoryList", {"pid": pid})
+    def category_list(self, pid: int = 1, deadline=None):
+        return self.call("/Index/CategoryList", {"pid": pid}, deadline=deadline)
 
-    def search(self, keywords: str, page: int = 1, page_size: int = 20):
+    def search(self, keywords: str, page: int = 1, page_size: int = 20, deadline=None):
         body = {"keywords": keywords, "area": "", "year": "", "column": "", "sort": "",
                 "lang": "", "class": "", "page": page, "pageSize": page_size}
-        return self.call("/Search/GetConditionList", body)
+        return self.call("/Search/GetConditionList", body, deadline=deadline)
 
-    def vod_info(self, vod_id):
-        return self.call("/Resource/GetVodInfo", {"vod_id": str(vod_id)})
+    def vod_info(self, vod_id, deadline=None):
+        return self.call("/Resource/GetVodInfo", {"vod_id": str(vod_id)}, deadline=deadline)
 
-    def playlist(self, vod_id, page: int = 1, page_size: int = 4000):
+    def playlist(self, vod_id, page: int = 1, page_size: int = 4000, deadline=None):
         return self.call("/Resource/GetOnePlayList",
-                         {"vod_id": str(vod_id), "pageSize": page_size, "page": page})
+                         {"vod_id": str(vod_id), "pageSize": page_size, "page": page},
+                         deadline=deadline)
 
-    def vurl_detail(self, vurl_id):
-        return self.call("/Resource/vurlDetail", {"vurl_id": int(vurl_id)})
+    def vurl_detail(self, vurl_id, deadline=None):
+        return self.call("/Resource/vurlDetail", {"vurl_id": int(vurl_id)}, deadline=deadline)
 
     def play_urls(self, vod_id, resolution: str = "", all_episodes: bool = False):
         """完整链路：GetOnePlayList -> vurlDetail，返回 [{name,resolution,m3u8,...}]。"""
@@ -565,11 +654,18 @@ class Spider(_BaseSpider):
     # ---------- 壳子生命周期 ----------
     def init(self, extend=""):
         self.name = "瓜子影视"
+        self.last_error = ""
         try:
-            self.api = GuaziApi.load(timeout=8.0, retries=2)
+            # init 零网络：只读本地登录态；没 token 时首次业务请求内登录(共用其总时限)
+            self.api = GuaziApi.load(timeout=6.0, retries=2, login_if_needed=False)
         except Exception as e:
-            self.api = None
+            self.api = GuaziApi(timeout=6.0, retries=2)
             self.last_error = str(e)
+
+    def _diag_card(self, what):
+        err = getattr(self, "last_error", "") or ""
+        return [{"vod_id": "diag", "vod_name": "瓜子影视 诊断", "vod_pic": "",
+                 "vod_remarks": (what + " " + err)[:90]}]
 
     def getName(self):
         return self.name
@@ -585,11 +681,11 @@ class Spider(_BaseSpider):
         pass
 
     def localProxy(self, param):
-        return None
+        return [404, "text/plain", b""]
 
     # ---------- 首页 ----------
-    def _home_items(self):
-        j = self.api.category_list(1)
+    def _home_items(self, deadline=None):
+        j = self.api.category_list(1, deadline=deadline)
         d = (j or {}).get("data") or {}
         vods, seen = [], set()
         for grp in d.get("list") or []:
@@ -601,51 +697,46 @@ class Spider(_BaseSpider):
         return vods, d
 
     def homeContent(self, filter=False):
+        deadline = time.time() + 11
         classes, seen = [], set()
-
         def add(tid, name):
             name = _strip_emoji(name)
             if tid not in seen and name:
                 seen.add(tid)
                 classes.append({"type_id": tid, "type_name": name})
-
         add("home", "推荐")
+        vods, d = [], {}
         try:
-            ip = (self.api.call("/Index/indexPid", {}) or {}).get("data") or []
+            ip = (self.api.call("/Index/indexPid", {}, deadline=deadline) or {}).get("data") or []
             for x in ip:
                 if isinstance(x, dict) and x.get("type") == "video" and x.get("pid"):
                     add("pid_%s" % x["pid"], x.get("name") or "")
         except Exception:
             pass
         try:
-            _, d = self._home_items()
+            # 只拉一次分组(原先 homeContent+_safe_home_list 各拉一遍)
+            vods, d = self._home_items(deadline=deadline)
             for grp in d.get("list") or []:
                 if grp.get("show_id"):
                     add("show_%s_%s" % (grp["show_id"], grp.get("show_pid") or grp.get("pid") or ""),
                         grp.get("type") or "")
-        except Exception:
-            pass
+        except Exception as e:
+            self.last_error = str(e)[:80]
         res = {"class": classes, "filters": {}}
         if not filter:
-            res["list"] = self._safe_home_list()
+            # 首页 list 只出前24条：原先223条/211KB 撑爆列表渲染
+            res["list"] = vods[:24] or self._diag_card("首页列表失败")
         return res
-
-    def _safe_home_list(self):
-        try:
-            vods, _ = self._home_items()
-            return vods
-        except Exception:
-            return []
 
     def homeVideoContent(self):
         return {"list": self._safe_home_list()}
 
     # ---------- 分类 ----------
-    def _category_from_groups(self, pid, pg=1, page_size=20):
+    def _category_from_groups(self, pid, pg=1, page_size=20, deadline=None):
         """用 CategoryList(pid) 的分组内容拼出分类列表（漫剧等分类走这里）。"""
         vods, seen = [], set()
         try:
-            c = self.api.category_list(pid)
+            c = self.api.category_list(pid, deadline=deadline)
             for grp in ((c or {}).get("data") or {}).get("list") or []:
                 for it in grp.get("list") or []:
                     v = _video_from_item(it)
@@ -654,6 +745,9 @@ class Spider(_BaseSpider):
                         vods.append(v)
         except Exception:
             pass
+        if not vods and int(pg or 1) == 1:
+            return {"list": self._diag_card("列表失败/无内容"), "page": 1,
+                    "pagecount": 1, "limit": 1, "total": 1}
         return {"list": vods if int(pg or 1) == 1 else [], "page": 1,
                 "pagecount": 1, "limit": len(vods) or page_size, "total": len(vods)}
 
@@ -665,30 +759,39 @@ class Spider(_BaseSpider):
             pg = 1
         page_size = 20
         vods, total = [], 0
+        deadline = time.time() + 11
         try:
             tid = str(tid)
+            if tid == "diag":
+                return {"list": self._diag_card("诊断"), "page": 1,
+                        "pagecount": 1, "limit": 1, "total": 1}
             if tid == "home":
-                vods, _ = self._home_items()
+                vods, _ = self._home_items(deadline=deadline)
                 # 推荐页没有分页：只在第 1 页返回
                 if pg > 1:
                     vods = []
                 total = len(vods)
-                return {"list": vods[:page_size] if pg == 1 else [], "page": 1,
-                        "pagecount": 1, "limit": page_size, "total": total}
+                lst = vods[:page_size] if pg == 1 else []
+                if not lst and pg == 1:
+                    lst = self._diag_card("列表失败/无内容")
+                return {"list": lst, "page": 1,
+                        "pagecount": 1, "limit": page_size, "total": total or len(lst)}
             if tid.startswith("show_"):
                 parts = tid.split("_")
                 show_id = parts[1] if len(parts) > 1 else ""
                 show_pid = parts[2] if len(parts) > 2 else ""
                 j = self.api.call("/Category/GetModuleList",
-                                  {"show_id": show_id, "show_pid": show_pid, "page": pg, "pageSize": page_size})
+                                  {"show_id": show_id, "show_pid": show_pid, "page": pg, "pageSize": page_size},
+                                  deadline=deadline)
             else:
                 pid = tid[4:] if tid.startswith("pid_") else tid
                 j = self.api.call("/Category/GetChoiceList",
-                                  {"pid": pid, "page": pg, "pageSize": page_size})
+                                  {"pid": pid, "page": pg, "pageSize": page_size},
+                                  deadline=deadline)
                 d = (j or {}).get("data") or {}
                 # 漫剧(62344) 这类分类 GetChoiceList 返回空，内容在 CategoryList(pid) 的分组里
                 if not (d.get("list") or []) and not int(d.get("total") or 0):
-                    return self._category_from_groups(pid, pg, page_size)
+                    return self._category_from_groups(pid, pg, page_size, deadline=deadline)
             d = (j or {}).get("data") or {}
             lst = d.get("list") or []
             total = int(d.get("total") or len(lst) or 0)
@@ -700,8 +803,14 @@ class Spider(_BaseSpider):
                 v = _video_from_item(it)
                 if v:
                     vods.append(v)
-        except Exception:
-            pass
+        except Exception as e:
+            self.last_error = str(e)[:80]
+        if not vods:
+            if pg > 1:
+                return {"list": [], "page": pg, "pagecount": pg,
+                        "limit": page_size, "total": (pg - 1) * page_size}
+            return {"list": self._diag_card("列表失败/无内容"), "page": 1,
+                    "pagecount": 1, "limit": 1, "total": 1}
         pagecount = max(1, _math.ceil(total / page_size)) if total else 1
         return {"list": vods, "page": pg, "pagecount": pagecount,
                 "limit": page_size, "total": total or len(vods)}
@@ -712,11 +821,20 @@ class Spider(_BaseSpider):
             vod_id = str(ids[0]) if ids else ""
         else:
             vod_id = str(ids or "")
+        if vod_id == "diag":
+            return {"list": [{"vod_id": "diag", "vod_name": "瓜子影视 诊断",
+                              "vod_pic": "", "vod_content": self.last_error or "接口/登录失败，稍后重试",
+                              "vod_play_from": "说明", "vod_play_url": "诊断$diag"}]}
+        deadline = time.time() + 11
         try:
-            j = self.api.vod_info(vod_id)
+            j = self.api.vod_info(vod_id, deadline=deadline)
             vi = ((j or {}).get("data") or {}).get("vodInfo") or {}
             if not vi:
-                return {"list": []}
+                self.last_error = str((j or {}).get("msg") or (j or {}).get("message") or "详情为空")[:80]
+                return {"list": [{"vod_id": vod_id, "vod_name": "瓜子影视 诊断",
+                                  "vod_pic": "", "vod_remarks": self.last_error,
+                                  "vod_content": "详情获取失败：" + self.last_error,
+                                  "vod_play_from": "说明", "vod_play_url": "诊断$diag"}]}
             vod = {
                 "vod_id": str(vi.get("vod_id") or vod_id),
                 "vod_name": _clean_name(vi.get("vod_name") or ""),
@@ -731,7 +849,7 @@ class Spider(_BaseSpider):
                 "type_name": " / ".join(vi.get("videoTag") or []) if isinstance(vi.get("videoTag"), list) else str(vi.get("videoTag") or ""),
             }
             # 播放列表：GetOnePlayList -> 每集一个 vurl_id
-            pl = self.api.playlist(vod_id, page=1, page_size=4000)
+            pl = self.api.playlist(vod_id, page=1, page_size=4000, deadline=deadline)
             urls = ((pl or {}).get("data") or {}).get("urls") or []
             eps = []
             for idx, u in enumerate(urls):
@@ -744,11 +862,15 @@ class Spider(_BaseSpider):
                 vod["vod_play_from"] = "瓜子影视"
                 vod["vod_play_url"] = "#".join(eps)
             else:
-                vod["vod_play_from"] = ""
-                vod["vod_play_url"] = ""
+                vod["vod_play_from"] = "瓜子影视"
+                vod["vod_play_url"] = "暂无播放地址$diag"
+                vod["vod_remarks"] = (vod.get("vod_remarks") or "") + " 暂无播放地址"
             return {"list": [vod]}
         except Exception as e:
-            return {"list": [], "msg": "详情获取失败: %s" % e}
+            self.last_error = str(e)[:80]
+            return {"list": [{"vod_id": vod_id, "vod_name": "瓜子影视 诊断",
+                              "vod_pic": "", "vod_content": "详情获取失败: %s" % e,
+                              "vod_play_from": "说明", "vod_play_url": "诊断$diag"}]}
 
     # ---------- 搜索 ----------
     def searchContent(self, key, quick=False, pg="1"):
@@ -758,7 +880,7 @@ class Spider(_BaseSpider):
             pg = 1
         vods, total = [], 0
         try:
-            j = self.api.search(str(key or ""), page=pg, page_size=20)
+            j = self.api.search(str(key or ""), page=pg, page_size=20, deadline=time.time() + 11)
             d = (j or {}).get("data") or {}
             lst = d.get("list") or []
             total = int(d.get("total") or len(lst) or 0)
@@ -771,8 +893,13 @@ class Spider(_BaseSpider):
                     if it.get("new_continue"):
                         v["vod_remarks"] = str(it.get("new_continue"))
                     vods.append(v)
-        except Exception:
-            pass
+        except Exception as e:
+            self.last_error = str(e)[:80]
+        if not vods:
+            if pg > 1:
+                return {"list": [], "page": pg, "pagecount": pg, "limit": 20, "total": (pg - 1) * 20}
+            return {"list": self._diag_card("搜索无结果/失败"), "page": 1,
+                    "pagecount": 1, "limit": 1, "total": 1}
         pagecount = max(1, _math.ceil(total / 20)) if total else 1
         return {"list": vods, "page": pg, "pagecount": pagecount, "limit": 20, "total": total or len(vods)}
 
@@ -780,9 +907,11 @@ class Spider(_BaseSpider):
     def playerContent(self, flag, id, vipFlags=None):
         try:
             sid = str(id or "")
+            if sid == "diag" or not sid:
+                return {"parse": 0, "url": "", "msg": "暂无播放地址 " + getattr(self, "last_error", "")}
             vurl_id = sid.split("vurl:", 1)[1] if "vurl:" in sid else sid
             vurl_id = int(_re.sub(r"\D", "", vurl_id))
-            j = self.api.vurl_detail(vurl_id)
+            j = self.api.vurl_detail(vurl_id, deadline=time.time() + 11)
             data = (j or {}).get("data") or []
             if not data:
                 return {"parse": 0, "url": "", "msg": "未取到播放地址"}

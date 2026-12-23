@@ -120,36 +120,57 @@ def _follow(entry, timeout=5):
         return ''
 
 
-def _alive(base):
+def _alive(base, timeout=5):
     """真出卡片才算活，光回 200 不算。"""
     try:
-        t = _http(base.rstrip('/') + P_CAT + '8/', timeout=8, ref=base.rstrip('/') + '/')
+        t = _http(base.rstrip('/') + P_CAT + '8/', timeout=timeout, ref=base.rstrip('/') + '/')
         return len(t) > 3000 and ('stui-vodlist' in t or P_PLAY in t)
     except Exception:
         return False
 
 
-def _probe():
-    """活口池优先（快、直连可用）→ 入口域跟随跳转（站方整批换子域时靠它跟上）"""
+def _probe(deadline=None):
+    """活口池+入口域并行竞速（旧版串行探 13 个域，死域名时最坏 100 秒+），总时限封顶。"""
+    deadline = deadline or (time.time() + 7)
     with _LOCK:
         now = time.time()
-        if now - _LIVE['at'] < LIVE_TTL:
+        if now - _LIVE['at'] < LIVE_TTL and _LIVE['base']:
             return _LIVE['base']
-        if _LIVE['base'] and _alive(_LIVE['base']):
-            _LIVE['at'] = now
-            return _LIVE['base']
-        for h in POOL:
-            if _alive(h):
-                _LIVE['base'] = h
-                _LIVE['at'] = now
-                return h
-        for e in ENTRY:
-            landed = _follow(e)
-            if landed and _alive(landed):
-                _LIVE['base'] = landed
-                _LIVE['at'] = now
-                return landed
-        _LIVE['at'] = now
+        if not _LIVE['base'] and now - _LIVE['at'] < 30:
+            return ''  # 负缓存：刚探完全死，30 秒内别反复竞速叠乘总时限
+        cached = _LIVE['base']
+    box = {}
+    def check_pool(h):
+        if _alive(h, timeout=max(1.0, min(5.0, deadline - time.time()))):
+            box.setdefault('base', h)
+    def check_entry(e):
+        landed = _follow(e, timeout=max(1.0, min(4.0, deadline - time.time())))
+        if landed and _alive(landed, timeout=max(1.0, min(5.0, deadline - time.time()))):
+            box.setdefault('base', landed)
+    # 两阶段：先活口池并行竞速，没活口才打入口域（13 路并发会把移动网络打满）
+    phases = [[(check_pool, h) for h in ([cached] if cached else []) + POOL],
+              [(check_entry, e) for e in ENTRY]]
+    for jobs in phases:
+        if 'base' in box or time.time() > deadline:
+            break
+        ths = []
+        for fn, arg in jobs:
+            t = threading.Thread(target=fn, args=(arg,), daemon=True)
+            t.start()
+            if t.ident is not None:
+                ths.append(t)
+        if not ths:  # 壳里线程没真启动，串行兜底（仍受 deadline 约束）
+            for fn, arg in jobs:
+                if time.time() > deadline or 'base' in box:
+                    break
+                fn(arg)
+        else:
+            while time.time() < deadline and 'base' not in box and any(t.is_alive() for t in ths):
+                time.sleep(0.05)
+    with _LOCK:
+        if box.get('base'):
+            _LIVE['base'] = box['base']
+        _LIVE['at'] = time.time()
         return _LIVE['base']
 
 
@@ -296,8 +317,9 @@ class _Relay(object):
         p = self.ensure()
         if not p:
             return src
-        return 'http://127.0.0.1:%d/proxy?t=%s&u=%s&r=%s' % (
+        u = 'http://127.0.0.1:%d/proxy?t=%s&u=%s&r=%s' % (
             p, kind, urllib.parse.quote(src, safe=''), urllib.parse.quote(ref or '', safe=''))
+        return u + '&f=cover.jpg' if kind == 'img' else u
 
     def _hls(self, src, ref):
         text = _http(src, timeout=25, ref=ref)
@@ -337,6 +359,7 @@ class Spider(_Spider):
         self.host = ''
         self.relay = _Relay()
         self._cache = {}
+        self._last_err = ''
 
     # ---------- 生命周期 ----------
     def init(self, extend=''):
@@ -382,7 +405,14 @@ class Spider(_Spider):
             return b
         return POOL[0] if POOL else ENTRY[0]
 
+    def _diag(self, why=''):
+        return {'vod_id': 'diag@gqck', 'vod_name': '⚠️ 暂无内容（点开看原因）', 'vod_pic': '',
+                'vod_remarks': '诊断',
+                'vod_content': '高清仓库没返回数据。%s 常见原因：移动网络打不开 gqck 子域、'
+                               '活口池已整批轮换。换网络/挂 VPN 后重试；一直不行需更新源的域名池。' % why}
+
     def _get(self, path, ref=None):
+        deadline = time.time() + 12
         url = path if path.startswith('http') else self._base().rstrip('/') + path
         now = time.time()
         hit = self._cache.get(url)
@@ -390,22 +420,51 @@ class Spider(_Spider):
             return hit[1]
         t = ''
         try:
-            t = _http(url, timeout=20, ref=ref or (self._base().rstrip('/') + '/'))
-        except Exception:
+            t = _http(url, timeout=max(1.0, min(8.0, deadline - time.time())),
+                      ref=ref or (self._base().rstrip('/') + '/'))
+        except Exception as e:
+            self._last_err = '%s: %s' % (type(e).__name__, str(e)[:60])
             t = ''
+        if (not t or len(t) <= 1500) and not path.startswith('http') \
+                and deadline - time.time() > 3:
+            # 当前子域死了：清缓存并行竞速换一个活口再试一次（共享 deadline）
+            self.host = ''
+            with _LOCK:
+                _LIVE['base'] = ''
+                _LIVE['at'] = 0
+            base = _probe(deadline=deadline)
+            if base:
+                self.host = base
+                url = base.rstrip('/') + path
+                try:
+                    t = _http(url, timeout=max(1.0, min(8.0, deadline - time.time())),
+                              ref=base.rstrip('/') + '/')
+                except Exception:
+                    t = ''
         if t and len(t) > 1500:
             self._cache[url] = (now, t)
         return t
 
+    def _wrap_pics(self, lst):
+        for c in lst or []:
+            pic = str(c.get('vod_pic') or '')
+            if pic.startswith('//'):
+                pic = 'https:' + pic
+            if pic.startswith('http') and '127.0.0.1' not in pic:
+                c['vod_pic'] = self.relay.url('img', pic, self._base().rstrip('/') + '/')
+        return lst
+
     # ---------- 首页 / 分类 ----------
     def homeContent(self, filter=False):
+        lst = self._wrap_pics(_cards(self._get(P_HOME), self._base()))
         return {
             'class': [{'type_name': n, 'type_id': i} for n, i in CLASSES],
-            'list': _cards(self._get(P_HOME), self._base()),
+            'list': lst or [self._diag(self._last_err)],
         }
 
     def homeVideoContent(self):
-        return {'list': _cards(self._get(P_HOME), self._base())}
+        lst = self._wrap_pics(_cards(self._get(P_HOME), self._base()))
+        return {'list': lst or [self._diag(self._last_err)]}
 
     def categoryContent(self, tid, pg, filter=False, extend=None):
         try:
@@ -415,7 +474,10 @@ class Spider(_Spider):
         cid = str(tid or '').strip() or CLASSES[0][1]
         # ⚠️ 第 N 页是 /vodtype/<id>-<N>/，不是 <id>/<id>-<N>/
         path = P_CAT + cid + '/' if page <= 1 else P_CAT + cid + '-%d/' % page
-        lst = _cards(self._get(path), self._base())
+        lst = self._wrap_pics(_cards(self._get(path), self._base()))
+        if not lst and page == 1:
+            return {'page': page, 'pagecount': page, 'limit': 1, 'total': 1,
+                    'list': [self._diag(self._last_err)]}
         more = len(lst) >= PAGE_SIZE
         return {
             'page': page,
@@ -430,8 +492,16 @@ class Spider(_Spider):
         target = str(ids[0]).strip() if ids else ''
         if target and not target.startswith('http'):
             target = self._base().rstrip('/') + ('/' + target.lstrip('/'))
+        if target.startswith('diag@'):
+            v = self._diag(); v['vod_play_from'] = '诊断'
+            v['vod_play_url'] = '提示$' + self._base().rstrip('/') + '/'
+            return {'list': [v]}
         html = self._get(target, ref=self._base().rstrip('/') + '/')
         base = self._base()
+        if not html or len(html) <= 1500:
+            v = self._diag(self._last_err); v['vod_id'] = target
+            v['vod_play_from'] = '诊断'; v['vod_play_url'] = '提示$' + base.rstrip('/') + '/'
+            return {'list': [v]}
 
         blob = ''
         i = html.find('player_aaaa')
@@ -471,7 +541,9 @@ class Spider(_Spider):
             name = SITE_NAME
 
         pic = ''
-        m = re.search(r'property="og:image" content="([^"]*)"', html)
+        m = (re.search(r'property="og:image"[^>]*content="([^"]*)"', html)
+             or re.search(r'content="([^"]*)"[^>]*property="og:image"', html)
+             or re.search(r'data-original="([^"]+\.(?:jpg|jpeg|png|webp)[^"]*)"', html))
         if m:
             pic = m.group(1)
         if pic.startswith('//'):
@@ -499,7 +571,13 @@ class Spider(_Spider):
 
         # 线路
         eps, names, seen = [], [], set()
+        target_id = ''
+        tm = re.search(r'/vodplay/(\d+)-', target)
+        if tm:
+            target_id = tm.group(1)
         for pm in re.finditer(r'/vodplay/(\d+)-(\d+)-(\d+)/', html):
+            if target_id and pm.group(1) != target_id:
+                continue  # 相关推荐的 vodplay 链接不能串进本片选集
             k = pm.group(2) + '-' + pm.group(3)
             if k in seen:
                 continue
@@ -544,7 +622,7 @@ class Spider(_Spider):
             page = self._base().rstrip('/') + ('/' + page.lstrip('/'))
         if '.m3u8' in page:
             return {'parse': 0, 'playUrl': '', 'url': self.relay.url('hls', page, page),
-                    'header': json.dumps({'User-Agent': UA})}
+                    'header': {'User-Agent': UA}}
 
         html = self._get(page, ref=self._base().rstrip('/') + '/')
         src = ''
@@ -559,7 +637,24 @@ class Spider(_Spider):
                 src = m.group(1).replace('\\/', '/')
         url = self.relay.url('hls', src, page) if src else page
         return {'parse': 0, 'playUrl': '', 'url': url,
-                'header': json.dumps({'User-Agent': UA})}
+                'header': {'User-Agent': UA}}
+
+    # ---------- localProxy 别名（封面/清单懒加载兜底，本机中继是主路） ----------
+    def localProxy(self, param):
+        try:
+            p = param if isinstance(param, dict) else {}
+            kind = str(p.get('t') or p.get('type') or 'img')
+            src = urllib.parse.unquote(str(p.get('u') or p.get('url') or ''))
+            ref = urllib.parse.unquote(str(p.get('r') or ''))
+            if not src.startswith('http'):
+                return [404, 'text/plain', b'']
+            if kind == 'hls':
+                return [200, 'application/vnd.apple.mpegurl', self.relay._hls(src, ref)]
+            body = _http(src, timeout=8, ref=ref, binary=True)
+            return [200, 'image/jpeg' if kind == 'img' else 'application/octet-stream', body]
+        except Exception:
+            return [502, 'text/plain', b'']
+    proxy = localProxy
 
     # ---------- 搜索 ----------
     def searchContent(self, key, quick=False, pg='1'):
@@ -572,7 +667,10 @@ class Spider(_Spider):
             page = 1
         tail = '----------1---.html' if page <= 1 else '----------%d---.html' % page
         url = self._base().rstrip('/') + P_SEARCH + urllib.parse.quote(kw) + tail
-        lst = _cards(self._get(url), self._base())
+        lst = self._wrap_pics(_cards(self._get(url), self._base()))
+        if not lst and page == 1:
+            return {'page': page, 'pagecount': page, 'limit': 1, 'total': 1,
+                    'list': [self._diag('没搜到「%s」，也可能是站点没返回。%s' % (kw, self._last_err))]}
         more = len(lst) >= PAGE_SIZE
         return {'page': page, 'pagecount': page + 1 if more else page,
                 'limit': len(lst), 'total': len(lst), 'list': lst}

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-GetAV 源 · v2026121904（2026-12-19 写，v4 修无码封面+题材翻页）
+GetAV 源 · v2026122301（2026-12-23 移动端修复：五域名并行竞速 getav.me 优先、CF限流重试、缓存最后好列表、13秒封顶）
 ①站点形态：Next.js SSR，中文 /zh。官方主站 getav.net，发布页 getav.info
   （2026-12-19 实测发布页 200，列主站 getav.net + 备用 me/live/co/ws；
   五个站 VM 侧全 Cloudflare 403 Attention Required，手机 IP 未验）。
@@ -24,6 +24,7 @@ GetAV 源 · v2026121904（2026-12-19 写，v4 修无码封面+题材翻页）
 import json
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -35,11 +36,14 @@ except Exception:
     class BaseSpider(object):
         pass
 
-HOSTS = ["https://getav.net", "https://getav.me", "https://getav.live",
+# getav.me 优先（海阔版 v6 实测：me 过 CF 最稳）；五域名并行竞速，先活先用
+HOSTS = ["https://getav.me", "https://getav.net", "https://getav.live",
          "https://getav.co", "https://getav.ws"]
 PUBLISH = "https://getav.info/zh/"
 UA = ("Mozilla/5.0 (Linux; Android 13; Pixel 6) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36")
+UA_ALT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 CLASSES = [("hot", "热门"), ("new-releases", "最新"), ("subtitle", "中文字幕"),
            ("censored", "有码"), ("uncensored", "无码"), ("4k", "4K"),
            ("stars", "演员"), ("genres", "题材"), ("studios", "片商"),
@@ -66,39 +70,82 @@ class Spider(BaseSpider):
             self.hosts = [str(cfg["host"]).rstrip("/")] + self.hosts
         self.host = self.hosts[0]
         self._diag = ""
+        self._cf_limited = False
+        # 最后好列表/详情缓存（进程内）：CF 限流/全域名挂时兜底出内容，不黑屏
+        self._list_cache = {}    # key -> (ts, items, pagecount, total)
+        self._detail_cache = {}  # slug -> (ts, vod dict)
 
-    # ---------- 网络：13 秒硬总时限，域名池挨个试 ----------
-    def _fetch(self, path, deadline):
-        """返回 (html, host)；全失败返回 ('', '')，诊断写 self._diag。"""
-        notes = []
-        for host in self.hosts:
-            left = deadline - time.time()
-            if left <= 0.5:
-                notes.append("超时")
-                break
-            url = host + path
-            req = urllib.request.Request(url, headers={
-                "User-Agent": UA, "Referer": host + "/zh",
-                "Accept-Language": "zh-CN,zh;q=0.9",
-                "Accept-Encoding": "identity"})
+    # ---------- 网络：13 秒硬总时限，五域名并行竞速 ----------
+    def _fetch_one(self, host, path, timeout, ua):
+        url = host + path
+        req = urllib.request.Request(url, headers={
+            "User-Agent": ua, "Referer": host + "/zh",
+            "Accept": "text/html,application/xhtml+xml,application/json,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "Accept-Encoding": "identity"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                body = r.read().decode("utf-8", "ignore")
+                code = r.getcode()
+        except urllib.error.HTTPError as e:
+            return host, "", "%s:%s" % (host.split("//")[1], e.code), e.code in (403, 429)
+        except Exception as e:
+            return host, "", "%s:%s" % (host.split("//")[1], type(e).__name__), False
+        if self._is_wall(body):
+            return host, "", "%s:CF盾" % host.split("//")[1], True
+        if code == 200 and len(body) > 2000:
+            return host, body, "", False
+        # 详情接口 JSON 可能 <2000 字：是合法 JSON 就算通
+        if code == 200 and body[:1] in "{[" and len(body) > 50:
+            return host, body, "", False
+        return host, "", "%s:%s/%d字" % (host.split("//")[1], code, len(body)), code in (403, 429)
+
+    def _fetch(self, path, deadline, ua=None, hosts=None):
+        """并行竞速全部候选域名，先返回合格页面者胜；全失败 ('','')，诊断写 _diag。"""
+        hosts = list(hosts or self.hosts)
+        left = deadline - time.time()
+        if left <= 0.5 or not hosts:
+            self._diag = (self._diag + " 超时").strip()
+            return "", ""
+        per = min(6.0, left)
+        notes, cf = [], False
+        ex = ThreadPoolExecutor(max_workers=len(hosts))
+        try:
+            futs = {ex.submit(self._fetch_one, h, path, per, ua or UA): h
+                    for h in hosts}
+            pending = set(futs)
+            while pending:
+                left = deadline - time.time()
+                if left <= 0:
+                    break
+                done, pending = wait(pending, timeout=left,
+                                     return_when=FIRST_COMPLETED)
+                if not done:
+                    break
+                for f in done:
+                    try:
+                        host, body, note, is_cf = f.result()
+                    except Exception:
+                        continue
+                    cf = cf or is_cf
+                    if body:
+                        self.host = host
+                        # 胜者排最前，下次竞速也优先（仍并行，不串行等它）
+                        if host in self.hosts:
+                            self.hosts.remove(host)
+                            self.hosts.insert(0, host)
+                        self._cf_limited = False
+                        return body, host
+                    if note:
+                        notes.append(note)
+        finally:
             try:
-                with urllib.request.urlopen(req, timeout=min(5.0, left)) as r:
-                    body = r.read().decode("utf-8", "ignore")
-                    code = r.getcode()
-            except urllib.error.HTTPError as e:
-                notes.append("%s:%s" % (host.split("//")[1], e.code))
-                continue
-            except Exception as e:
-                notes.append("%s:%s" % (host.split("//")[1], type(e).__name__))
-                continue
-            if self._is_wall(body):
-                notes.append("%s:CF盾" % host.split("//")[1])
-                continue
-            if code == 200 and len(body) > 2000:
-                self.host = host
-                return body, host
-            notes.append("%s:%s/%d字" % (host.split("//")[1], code, len(body)))
-        self._diag = " ".join(notes)
+                ex.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                ex.shutdown(wait=False)
+        self._cf_limited = cf
+        if notes:
+            self._diag = " ".join(notes)
         return "", ""
 
     @staticmethod
@@ -108,35 +155,51 @@ class Spider(BaseSpider):
         low = body[:6000].lower()
         return any(k in low for k in ("just a moment", "cf_chl_opt",
                                        "attention required",
-                                       "cf-browser-verification"))
+                                       "cf-browser-verification",
+                                       "challenge-platform"))
 
     def _discover(self, deadline):
-        """域名池全挂时读发布页找新域名。"""
-        left = deadline - time.time()
-        if left <= 1:
-            return False
-        try:
-            req = urllib.request.Request(PUBLISH, headers={"User-Agent": UA})
-            with urllib.request.urlopen(req, timeout=min(5.0, left)) as r:
-                body = r.read().decode("utf-8", "ignore")
-        except Exception:
-            return False
-        found = []
-        for h in re.findall(r"https://(getav\.[a-z]+)", body):
-            u = "https://" + h
-            if h != "getav.info" and u not in self.hosts and u not in found:
-                found.append(u)
-        if found:
-            self.hosts = found + self.hosts
-            return True
-        return False
+        """域名池全挂时读发布页 getav.info 找新域名（/zh/ 不通试根路径）。"""
+        for pub in (PUBLISH, "https://getav.info/"):
+            left = deadline - time.time()
+            if left <= 1:
+                return []
+            try:
+                req = urllib.request.Request(pub, headers={"User-Agent": UA})
+                with urllib.request.urlopen(req, timeout=min(4.0, left)) as r:
+                    body = r.read().decode("utf-8", "ignore")
+            except Exception:
+                continue
+            found = []
+            for h in re.findall(r"(?:https://)?(getav\.[a-z]+)", body):
+                u = "https://" + h
+                if h != "getav.info" and u not in self.hosts and u not in found:
+                    found.append(u)
+            if found:
+                self.hosts = found + self.hosts
+                return found
+        return []
 
-    def _get_page(self, path):
-        deadline = time.time() + BUDGET
+    def _get_page(self, path, deadline=None):
+        """竞速 -> CF限流换UA重试一次 -> 发布页发现新域名再竞速，全程共用 deadline。"""
+        if deadline is None:
+            deadline = time.time() + BUDGET
         body, host = self._fetch(path, deadline)
-        if not body and self._discover(deadline):
-            body, host = self._fetch(path, deadline)
-        return body, host
+        if body:
+            return body, host
+        # CF 限流（403/429/盾页）：稍等 + 换桌面 UA 再竞速一轮（双通道）
+        if self._cf_limited and deadline - time.time() > 4:
+            time.sleep(1.2)
+            body, host = self._fetch(path, deadline, ua=UA_ALT)
+            if body:
+                return body, host
+        if deadline - time.time() > 3:
+            found = self._discover(deadline)
+            if found and deadline - time.time() > 1:
+                body, host = self._fetch(path, deadline, hosts=found + self.hosts)
+                if body:
+                    return body, host
+        return "", ""
 
     # ---------- 解析 ----------
     @staticmethod
@@ -248,34 +311,48 @@ class Spider(BaseSpider):
 
     def _diag_card(self, what):
         return [{"vod_id": "diag", "vod_name": "GetAV 诊断",
-                 "vod_pic": "", "vod_remarks": (what + " " + self._diag)[:60]}]
+                 "vod_pic": "", "vod_remarks": (what + " " + self._diag)[:90]}]
 
     # ---------- 接口 ----------
     def homeContent(self, filter=False):
         return {"class": [{"type_id": t, "type_name": n} for t, n in CLASSES],
                 "list": []}
 
+    def _cached_list(self, key, pg, what):
+        hit = self._list_cache.get(key)
+        if hit and time.time() - hit[0] < 86400 and hit[1]:
+            items = [dict(x) for x in hit[1]]
+            return {"list": self._diag_card(what + "，显示缓存") + items,
+                    "page": pg, "pagecount": hit[2], "limit": 40,
+                    "total": hit[3]}
+        return None
+
     def categoryContent(self, tid, pg, filter=False, extend=None):
         pg = int(pg or 1)
         tid = str(tid)
+        key = ("cat", tid, pg)
         body, _ = self._get_page("/zh/%s?page=%d" % (tid, pg))
         if not body:
-            return {"list": self._diag_card("列表失败"), "page": pg,
-                    "pagecount": pg, "limit": 40, "total": 40}
+            return self._cached_list(key, pg, "列表失败") or {
+                "list": self._diag_card("列表失败"), "page": pg,
+                "pagecount": pg, "limit": 40, "total": 40}
         if tid in DIRS:
             items = self._parse_dir(body, tid)
         else:
             items = self._parse_list(body)
         if not items:
             self._diag = "页面%d字无卡片" % len(body)
-            return {"list": self._diag_card("解析空"), "page": pg,
-                    "pagecount": pg, "limit": 40, "total": 40}
+            return self._cached_list(key, pg, "解析空") or {
+                "list": self._diag_card("解析空"), "page": pg,
+                "pagecount": pg, "limit": 40, "total": 40}
         # 题材 433 个全在一页：超一页上限视为全量，不报下一页，
         # 否则翻到第 2 页只有诊断卡（2026-12-19 实测）
         full = 20 <= len(items) <= 60
+        pagecount = pg + 1 if full else pg
+        total = (pg + 1) * 40 if full else (pg - 1) * 40 + len(items)
+        self._list_cache[key] = (time.time(), items, pagecount, total)
         return {"list": items, "page": pg,
-                "pagecount": pg + 1 if full else pg, "limit": 40,
-                "total": (pg + 1) * 40 if full else (pg - 1) * 40 + len(items)}
+                "pagecount": pagecount, "limit": 40, "total": total}
 
     def detailContent(self, ids):
         slug = str(ids[0]) if isinstance(ids, (list, tuple)) else str(ids)
@@ -285,7 +362,9 @@ class Spider(BaseSpider):
                               "vod_play_from": "说明",
                               "vod_play_url": "诊断$diag"}]}
         title, pic, eps = slug.upper(), "", []
-        api, host = self._get_page("/api/movies/" + slug)
+        deadline = time.time() + BUDGET
+        api, host = self._get_page("/api/movies/" + slug,
+                                   deadline=min(deadline, time.time() + 8))
         if api:
             try:
                 data = json.loads(api).get("data") or {}
@@ -301,7 +380,7 @@ class Spider(BaseSpider):
                     eps.append((str(src.get("type") or "播放"), u))
         body = ""
         if not eps:
-            body, host = self._get_page("/zh/videos/" + slug)
+            body, host = self._get_page("/zh/videos/" + slug, deadline=deadline)
         if body:
             s = self._unescape(body)
             tm = re.search(r'property="og:title" content="([^"]+)"', s)
@@ -312,11 +391,17 @@ class Spider(BaseSpider):
                 pic = pm.group(1)
             eps = eps or self._play_urls(s)
         if not eps:
+            hit = self._detail_cache.get(slug)
+            if hit and time.time() - hit[0] < 86400:
+                return {"list": [dict(hit[1])]}
             # 没直链：嗅探详情页，如实标注
             eps = [("嗅探播放", (host or self.host) + "/zh/videos/" + slug)]
-        return {"list": [{"vod_id": slug, "vod_name": title, "vod_pic": self._pic(pic, 600),
-                          "vod_content": "", "vod_play_from": "GetAV专线",
-                          "vod_play_url": "#".join("%s$%s" % e for e in eps)}]}
+        vod = {"vod_id": slug, "vod_name": title, "vod_pic": self._pic(pic, 600),
+               "vod_content": "", "vod_play_from": "GetAV专线",
+               "vod_play_url": "#".join("%s$%s" % e for e in eps)}
+        if eps and eps[0][0] != "嗅探播放":
+            self._detail_cache[slug] = (time.time(), vod)
+        return {"list": [vod]}
 
     def _play_urls(self, s):
         urls, seen = [], set()
@@ -349,17 +434,32 @@ class Spider(BaseSpider):
     def searchContent(self, key, quick, pg="1"):
         pg = int(pg or 1)
         q = urllib.parse.quote(str(key))
-        body, _ = self._get_page("/zh/search?q=%s&page=%d" % (q, pg))
+        ckey = ("search", str(key), pg)
+        deadline = time.time() + BUDGET
+        body, _ = self._get_page("/zh/search?q=%s&page=%d" % (q, pg),
+                                 deadline=min(deadline, time.time() + 8))
+        if not body and deadline - time.time() > 1:
+            body, _ = self._get_page("/zh/search/%s?page=%d" % (q, pg),
+                                     deadline=deadline)
         if not body:
-            body, _ = self._get_page("/zh/search/%s?page=%d" % (q, pg))
-        if not body:
-            return {"list": self._diag_card("搜索失败"), "page": pg,
-                    "pagecount": pg, "limit": 24, "total": 24}
+            return self._cached_list(ckey, pg, "搜索失败") or {
+                "list": self._diag_card("搜索失败"), "page": pg,
+                "pagecount": pg, "limit": 24, "total": 24}
         items = self._parse_list(body)
+        if not items:
+            self._diag = "页面%d字无卡片" % len(body)
+            if pg > 1:
+                return {"list": [], "page": pg, "pagecount": pg,
+                        "limit": 24, "total": (pg - 1) * 24}
+            return self._cached_list(ckey, pg, "搜索无结果") or {
+                "list": self._diag_card("搜索无结果"), "page": pg,
+                "pagecount": pg, "limit": 24, "total": 24}
         full = len(items) >= 20
+        pagecount = pg + 1 if full else pg
+        total = (pg + 1) * 24 if full else (pg - 1) * 24 + len(items)
+        self._list_cache[ckey] = (time.time(), items, pagecount, total)
         return {"list": items, "page": pg,
-                "pagecount": pg + 1 if full else pg, "limit": 24,
-                "total": (pg + 1) * 24 if full else (pg - 1) * 24 + len(items)}
+                "pagecount": pagecount, "limit": 24, "total": total}
 
     def localProxy(self, param):
         return [403, "text/plain", b"forbidden"]

@@ -449,6 +449,19 @@ class Spider(_BaseSpider):
     def _ret(self, obj):
         return obj if _PYRAMID else json.dumps(obj, ensure_ascii=False)
 
+    # ---- 手机端体检: 共享总时限(12s) + 诊断卡 ----
+    def _begin(self, budget=12, soft=False):
+        # 入口强制重置(上一调用的剩余预算不能截断本次); 内部 soft 不重置
+        if soft and getattr(self, "_dl", 0) > time.time():
+            return
+        self._dl = time.time() + budget
+    def _remain(self):
+        dl = getattr(self, "_dl", 0)
+        return max(0.0, dl - time.time()) if dl else 12.0
+    def _diag(self, msg, pg=1):
+        return self._ret({"list": [{"vod_id": "diagnostic", "vod_name": "⚠ 一个ONE 暂无内容/加载失败",
+            "vod_pic": "", "vod_remarks": msg}], "page": pg, "pagecount": 1, "limit": 1, "total": 1})
+
     def getName(self):
         return "一个ONE"
 
@@ -494,7 +507,7 @@ class Spider(_BaseSpider):
         for u in urls:
             try:
                 req = urllib.request.Request(str(u), headers={"User-Agent": UA})
-                r = urllib.request.urlopen(req, timeout=15, context=_SSL)
+                r = urllib.request.urlopen(req, timeout=min(5, max(1, self._remain())), context=_SSL)
                 txt = r.read().decode("utf-8", "ignore").strip()
                 if not txt:
                     continue
@@ -538,7 +551,7 @@ class Spider(_BaseSpider):
 
             def _try(host):
                 try:
-                    j = self._raw_post(host, "/v2.5/bootstrap", {}, token="")
+                    j = self._raw_post(host, "/v2.5/bootstrap", {}, token="", timeout=min(8, max(1, self._remain())))
                     if j and j.get("code") == 200 and (j.get("data") or {}).get("user", {}).get("token"):
                         return (host, j)
                 except Exception:
@@ -651,7 +664,9 @@ class Spider(_BaseSpider):
             return None
         last = None
         for host in self._api_hosts():
-            j = self._raw_post(host, path, form, token=Spider._CACHE.get("token") or "")
+            if self._remain() < 1:
+                break
+            j = self._raw_post(host, path, form, token=Spider._CACHE.get("token") or "", timeout=min(8, max(1, self._remain())))
             if j is None:
                 continue
             if j.get("__auth__"):
@@ -691,7 +706,7 @@ class Spider(_BaseSpider):
         if not base:
             return url
         sep = "&" if "?" in base else "?"
-        return base + sep + "type=img&url=" + urllib.parse.quote(url, safe="")
+        return base + sep + "type=img&url=" + urllib.parse.quote(url, safe="") + "&f=cover.jpg"
 
     def _pic(self, path):
         """封面：绝对化 → 包代理（加密存储，必须走 localProxy 解密）"""
@@ -746,6 +761,7 @@ class Spider(_BaseSpider):
 
     # ---------------- 首页 ----------------
     def homeContent(self, filter=False):
+        self._begin(11)
         # 分类结构对齐 App「发现」页：图文/阅读/影视/电台/写真/漫画
         # （DiscoveryFragment model tab 序列），其后挂 series 专辑流与其他入口。
         classes = [
@@ -794,6 +810,7 @@ class Spider(_BaseSpider):
         return self._ret({"class": classes, "list": feed, "filters": filters})
 
     def homeVideoContent(self):
+        self._begin(11)
         try:
             data = self._api_post("/v2.5/article/discovery",
                                   {"model_id": 3, "series_category": 0,
@@ -802,7 +819,7 @@ class Spider(_BaseSpider):
                 return self._ret({"list": [self._from_discovery(x) for x in data[:20]]})
         except Exception:
             pass
-        return self._ret({"list": []})
+        return self._diag("首页接口无返回：域名/网络异常，稍后重试或检查 VPN")
 
     # ---------------- 分类列表 ----------------
     # 「发现」页子分类（App 同款：DiscoveryFragment 的 model tab 序列，
@@ -827,6 +844,7 @@ class Spider(_BaseSpider):
     }
 
     def categoryContent(self, tid="", pg="1", filter=False, extend=None):
+        self._begin(11)
         tid = str(tid or "")
         try:
             pg = int(pg)
@@ -853,7 +871,7 @@ class Spider(_BaseSpider):
             return self._cat_day(ext)
         if tid == "actor":
             return self._cat_actor(pg, ext)
-        return self._ret({"list": [], "page": pg, "pagecount": 1, "limit": 20, "total": 0})
+        return self._diag("不支持的分类：" + tid, pg) if pg <= 1 else self._ret({"list": [], "page": pg, "pagecount": pg, "limit": 20, "total": 0})
 
     def _month_span(self, ext):
         """年份/月份筛选 → (起始月, 截止月)（均取当月 1 号；服务端按忽略日期的月份过滤）。
@@ -884,6 +902,8 @@ class Spider(_BaseSpider):
         items = []
         first_month = (Spider._CACHE.get("first_day") or "2019-11-08")[:8] + "01"
         for _ in range(90):
+            if self._remain() < 1:
+                break
             if st["served"] >= pg:
                 break
             st["page"] += 1
@@ -901,6 +921,8 @@ class Spider(_BaseSpider):
             items = [self._from_discovery(x) for x in lst]
             st["served"] += 1
         total = len(items)
+        if not items and pg <= 1:
+            return self._diag("分类接口无返回/该月无内容：稍后重试或换年月筛选", pg)
         return self._ret({"list": items, "page": pg,
                           "pagecount": 9999 if total else pg,
                           "limit": 20, "total": total})
@@ -911,6 +933,8 @@ class Spider(_BaseSpider):
         data = self._api_post(path, {"type": 0, "page": pg, "size": 20, "sort": sort})
         lst = data if isinstance(data, list) else []
         items = [self._from_series(x) for x in lst]
+        if not items and pg <= 1:
+            return self._diag("合集接口无返回：域名/网络异常，稍后重试", pg)
         return self._ret({"list": items, "page": pg,
                           "pagecount": 9999 if items else pg,
                           "limit": 20, "total": len(items)})
@@ -920,6 +944,8 @@ class Spider(_BaseSpider):
         data = self._api_post("/v2.5/article/day", {"published_at": date})
         info = (data or {}).get("info") or [] if isinstance(data, dict) else []
         items = [self._from_discovery(x) for x in info]
+        if not items:
+            return self._diag("每日ONE 接口无返回：域名/网络异常，稍后重试", 1)
         return self._ret({"list": items, "page": 1,
                           "pagecount": 1, "limit": 20, "total": len(items)})
 
@@ -942,6 +968,8 @@ class Spider(_BaseSpider):
             elif isinstance(data, list):
                 lst = data
         items = [self._from_actor(x) for x in lst]
+        if not items and pg <= 1:
+            return self._diag("女优名录接口无返回：域名/网络异常，稍后重试", pg)
         return self._ret({"list": items, "page": pg,
                           "pagecount": 9999 if items else pg,
                           "limit": 20, "total": len(items)})
@@ -1144,8 +1172,9 @@ __BODY__
                 .replace("__BODY__", "\n".join(parts)))
 
     def detailContent(self, ids):
+        self._begin(11)
         if not ids:
-            return self._ret({"list": []})
+            return self._diag("详情接口无返回/无效ID：稍后重试")
         vid = ids[0] if isinstance(ids, (list, tuple)) else ids
         vid = str(vid)
 
@@ -1160,10 +1189,10 @@ __BODY__
         try:
             aid = int(vid)
         except Exception:
-            return self._ret({"list": []})
+            return self._diag("详情接口无返回/无效ID：稍后重试")
         d = self._detail_cached(aid)
         if not d:
-            return self._ret({"list": []})
+            return self._diag("详情接口无返回/无效ID：稍后重试")
 
         model = d.get("model_id") or 0
         scat = d.get("series_category") or 0
@@ -1406,6 +1435,7 @@ __BODY__
 
     # ---------------- 搜索 ----------------
     def searchContent(self, key, quick=False, pg="1"):
+        self._begin(11)
         key = str(key or "").strip()
         if not key:
             return self._ret({"list": []})
@@ -1444,6 +1474,8 @@ __BODY__
         merged = sorted(results.values(),
                         key=lambda x: str(x.get("published_at") or ""), reverse=True)
         items = [self._from_discovery(x) for x in merged]
+        if not items and pg <= 1:
+            return self._diag("未找到「%s」或搜索接口无返回：换词或稍后重试" % key, pg)
         return self._ret({"list": items, "page": pg,
                           "pagecount": 9999 if items else pg,
                           "limit": 20, "total": len(items)})
@@ -1458,14 +1490,14 @@ __BODY__
         for u in cands[:3]:
             try:
                 req = urllib.request.Request(u, method="HEAD", headers={"User-Agent": APP_UA})
-                r = urllib.request.urlopen(req, timeout=8, context=_SSL)
+                r = urllib.request.urlopen(req, timeout=min(4, max(1, self._remain())), context=_SSL)
                 if r.status in (200, 206):
                     return u
             except Exception:
                 try:
                     req = urllib.request.Request(u, headers={"User-Agent": APP_UA,
                                                              "Range": "bytes=0-0"})
-                    r = urllib.request.urlopen(req, timeout=8, context=_SSL)
+                    r = urllib.request.urlopen(req, timeout=min(4, max(1, self._remain())), context=_SSL)
                     if r.status in (200, 206):
                         return u
                 except Exception:
@@ -1473,6 +1505,7 @@ __BODY__
         return cands[0]
 
     def playerContent(self, flag="", id="", vipFlags=""):
+        self._begin(11)
         pid = str(id or "")
         header = {"User-Agent": APP_UA}
 
@@ -1599,7 +1632,7 @@ __BODY__
         for u in hosts[:4]:
             try:
                 req = urllib.request.Request(u, headers={"User-Agent": APP_UA})
-                r = urllib.request.urlopen(req, timeout=20, context=_SSL)
+                r = urllib.request.urlopen(req, timeout=8, context=_SSL)
                 data = r.read()
                 if data:
                     break

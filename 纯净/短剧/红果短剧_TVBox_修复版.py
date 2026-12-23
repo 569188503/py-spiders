@@ -562,7 +562,7 @@ def _hg_route_of(tid):
         return t
     return _HG_ALIAS.get(t, "real-drama")
 
-def _hg_category_page(route, cat, page):
+def _hg_category_page(route, cat, page, timeout=10):
     """官方分类页：/category/{route}/{item}?page=N，数据在 _ROUTER_DATA。"""
     route = _hg_route_of(route)
     path = "/category/" + route
@@ -571,7 +571,7 @@ def _hg_category_page(route, cat, page):
     sess = requests.Session()
     sess.trust_env = False
     sess.headers.update({"User-Agent": UA, "Referer": SITE + "/"})
-    r = sess.get(SITE + path, params={"page": str(max(1, int(page or 1)))}, timeout=25)
+    r = sess.get(SITE + path, params={"page": str(max(1, int(page or 1)))}, timeout=max(2, timeout))
     html = r.text or ""
     m = re.search(r"(?:window\.)?_ROUTER_DATA\s*=\s*", html)
     if not m:
@@ -9612,6 +9612,10 @@ class Spider(_BaseSpider):
             _hg_diag("home", "rec", n=0, why="已关闭首页推荐（HG_HOME_REC=1 可恢复）")
         return {"class": class_list, "filters": filters, "list": vlist}
 
+    def _hg_diag_card(self, what):
+        return [{"vod_id": "hg-diag", "vod_name": "红果短剧 诊断", "vod_pic": "",
+                 "vod_remarks": what}]
+
     def categoryContent(self, tid, pg, filter, extend):
         """走官方分类页 /category/{route}/{item}?page=N，标题取官方 series_name。"""
         try:
@@ -9635,19 +9639,30 @@ class Spider(_BaseSpider):
         if cat in ("all", u"全部", "0", "all_cat"):
             cat = ""
         if str(tid) in ("rank", "new"):
-            return _hg_rank_content(tid, page, cat)
+            res = _hg_rank_content(tid, page, cat)
+            if not res.get("list") and page == 1:
+                res = {"page": 1, "pagecount": 1, "limit": 1, "total": 1,
+                       "list": self._hg_diag_card("榜单列表失败/无内容，稍后重试")}
+            return res
+        _t0 = time.time()
         try:
-            p = _hg_category_page(route, cat, page)
+            p = _hg_category_page(route, cat, page, timeout=10)
         except Exception:
-            p = _hg_category_page("real-drama", cat, page)
+            # 兜底分类与首试共用13秒总时限(原先25+25最坏50秒)
+            p = _hg_category_page("real-drama", cat, page,
+                                  timeout=max(2, 13 - (time.time() - _t0)))
         rows = p.get("recommendList") or []
         page_data = p.get("pagination") or {}
+        items = _hg_cat_list(rows)
+        if not items and page == 1:
+            return {"page": 1, "pagecount": 1, "limit": 1, "total": 1,
+                    "list": self._hg_diag_card("分类列表失败/无内容，稍后重试")}
         return {
             "page": page,
             "pagecount": int(page_data.get("totalPages") or 1),
             "limit": len(rows),
             "total": int(page_data.get("total") or len(rows)),
-            "list": _hg_cat_list(rows),
+            "list": items,
         }
 
     def searchContent(self, key, quick=False, pg="1"):
@@ -9701,6 +9716,9 @@ class Spider(_BaseSpider):
             _hg_prefetch([x.get("vod_id") for x in out], 2)
         except Exception:
             pass
+        if not out and page == 1:
+            return {"page": 1, "pagecount": 1, "limit": 1, "total": 1,
+                    "list": self._hg_diag_card("搜索无结果/失败，换词或稍后重试")}
         return {
             "page": page,
             "pagecount": max(1, min(50, total_pages if total_pages else 1)),
@@ -9713,6 +9731,10 @@ class Spider(_BaseSpider):
     def detailContent(self, ids):
         """壳可能一次要好几个（批量解析）：逐部出卡；只传一个时行为完全不变。"""
         id_list = list(ids) if isinstance(ids, (list, tuple)) else [ids]
+        if len(id_list) == 1 and str(id_list[0]) == "hg-diag":
+            return {"list": [{"vod_id": "hg-diag", "vod_name": "红果短剧 诊断",
+                              "vod_pic": "", "vod_content": "列表/搜索请求失败或无结果，稍后重试",
+                              "vod_play_from": "说明", "vod_play_url": "诊断$hg-diag"}]}
         out = []
         for _one in id_list[:10]:
             try:
@@ -9721,6 +9743,10 @@ class Spider(_BaseSpider):
                 _hg_diag("detail", "skip", id=_hg_clean(_one, 30), err=type(exc).__name__)
         if len(id_list) > 1:
             _hg_diag("detail", "batch", asked=len(id_list), got=len(out))
+        if not out:
+            return {"list": [{"vod_id": "hg-diag", "vod_name": "红果短剧 诊断",
+                              "vod_pic": "", "vod_content": "详情获取失败，稍后重试",
+                              "vod_play_from": "说明", "vod_play_url": "诊断$hg-diag"}]}
         return {"list": out}
 
     def _detail_one(self, ids):

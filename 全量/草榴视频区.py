@@ -152,10 +152,10 @@ class _ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
 class _ProxyHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
-            real_url = unquote(self.path[1:])
+            real_url = unquote(self.path[1:].split('&f=')[0])
             if not real_url or not real_url.startswith('http'):
                 self.send_response(404); self.end_headers(); return
-            r = _proxy_session.get(real_url, headers=_proxy_headers, timeout=20, verify=False)
+            r = _proxy_session.get(real_url, headers=_proxy_headers, timeout=8, verify=False)
             ct = r.headers.get('Content-Type', 'image/jpeg')
             self.send_response(200)
             self.send_header('Content-Type', ct)
@@ -186,11 +186,13 @@ def _start_proxy():
 class Spider(BaseSpider):
     session = requests.Session()
     host = 'https://t66yy.cc'
+    _FALLBACK_CATS = [{'type_id': '30121', 'type_name': '日韩无码'}, {'type_id': '200121', 'type_name': '中文字幕'}, {'type_id': '210121', 'type_name': '动漫精品'}, {'type_id': '250121', 'type_name': '三级自慰'}, {'type_id': '260121', 'type_name': '强奸乱伦'}, {'type_id': '10121', 'type_name': '国产自拍'}, {'type_id': '20121', 'type_name': '欧美极品'}, {'type_id': '230201', 'type_name': '主播直播'}, {'type_id': '470201', 'type_name': '91探花'}, {'type_id': '590201', 'type_name': '传媒出品'}, {'type_id': '340201', 'type_name': '自拍偷拍'}, {'type_id': '370201', 'type_name': '日本精品'}, {'type_id': '300201', 'type_name': '欧美精品'}, {'type_id': '200201', 'type_name': '精品推荐'}, {'type_id': '220201', 'type_name': '国产色情'}, {'type_id': '40131', 'type_name': '国产精品'}, {'type_id': '230131', 'type_name': '日韩精品'}, {'type_id': '420131', 'type_name': '大秀视频'}, {'type_id': '210151', 'type_name': '网红主播'}, {'type_id': '220151', 'type_name': '成人动漫'}, {'type_id': '230151', 'type_name': '欧美情色'}, {'type_id': '240151', 'type_name': '国模私拍'}, {'type_id': '270151', 'type_name': '韩国伦理'}, {'type_id': '10151', 'type_name': '国产情色'}, {'type_id': '20151', 'type_name': '日本无码'}]
 
     def __init__(self):
         super().__init__()
         self._categories_cache = None
         self._debug = True
+        self._last_err = ''
 
     def _log(self, msg):
         if self._debug: print(f'[t66yy] {msg}')
@@ -202,15 +204,34 @@ class Spider(BaseSpider):
     def manualVideoCheck(self): return False
     def destroy(self): pass
 
-    def localProxy(self, param): return [404, 'text/plain', '']
+    def _diag(self, why=''):
+        return {'vod_id': 'diag@t66yy', 'vod_name': '⚠️ 暂无内容（点开看原因）', 'vod_pic': '',
+                'vod_remarks': '诊断',
+                'vod_content': '草榴视频区没返回数据。%s 常见原因：移动网络打不开 t66yy.cc、'
+                               '站点对当前 IP 返回拦截页。换网络/挂 VPN 后重试；一直不行说明域名已轮换，需更新源。' % why}
+
+    def localProxy(self, param):
+        # proxy 别名：封面懒加载兜底（列表封面走本机中继）
+        try:
+            p = param if isinstance(param, dict) else {}
+            url = str(p.get('url') or p.get('u') or '')
+            if url and not url.startswith('http'):
+                url = unquote(url)
+            if not url.startswith('http'):
+                return [404, 'text/plain', b'']
+            r = self.session.get(url, headers=self._get_headers(), timeout=8, verify=False)
+            if r.status_code != 200:
+                return [r.status_code, 'text/plain', b'']
+            return [200, r.headers.get('Content-Type', 'image/jpeg'), r.content]
+        except Exception:
+            return [502, 'text/plain', b'']
+    proxy = localProxy
 
     def init(self, extend=''):
+        # init 轻量：不抓站（旧版 init 里重试抓首页，死域名时最坏转圈 90 秒+）
         self.session.verify = False
         self.session.headers.update(self._get_headers())
         _start_proxy()
-        text = self._fetch(self.host)
-        if text:
-            self._load_categories(text)
 
     def _get_headers(self, referer=None):
         headers = {
@@ -224,22 +245,34 @@ class Spider(BaseSpider):
     def _proxy_url(self, url):
         if not url: return ''
         if url.startswith('http://127.0.0.1'): return url
-        return f'http://127.0.0.1:{_proxy_port}/{quote(url, safe="")}'
+        return f'http://127.0.0.1:{_proxy_port}/{quote(url, safe="")}&f=cover.jpg'
 
-    def _fetch(self, url, referer=None, retries=3):
+    def _fetch(self, url, referer=None, retries=2, deadline=None):
+        # 重试共享总时限（默认 11 秒封顶），单请求最多 8 秒
+        deadline = deadline or (time.time() + 11)
         for i in range(retries):
+            remain = deadline - time.time()
+            if remain < 1.2:
+                break
             try:
                 if referer is None: referer = self.host + '/'
                 headers = self._get_headers(referer)
-                if i > 0: time.sleep(random.uniform(0.5, 1.5))
-                r = self.session.get(url, headers=headers, timeout=30, verify=False)
+                r = self.session.get(url, headers=headers,
+                                     timeout=max(1.0, min(8.0, remain)), verify=False)
                 r.encoding = 'utf-8'
-                if r.status_code == 200: return r.text
+                if r.status_code == 200:
+                    if '系统信息' in r.text[:2000] and '/list/' not in r.text:
+                        self._last_err = '站点返回拦截页（系统信息），当前网络/IP 被拦'
+                        return ''
+                    return r.text
                 elif r.status_code in [403, 429, 503]:
+                    self._last_err = 'HTTP %s 被拦截' % r.status_code
                     self._log(f'请求被拦截 [{r.status_code}]，重试 {i+1}/{retries}')
                 else:
+                    self._last_err = 'HTTP %s' % r.status_code
                     return ''
             except Exception as e:
+                self._last_err = '%s: %s' % (type(e).__name__, str(e)[:60])
                 self._log(f'请求异常 [{e}]，重试 {i+1}/{retries}')
         return ''
 
@@ -269,7 +302,7 @@ class Spider(BaseSpider):
             for href, b64_name in re.findall(r'<a href="(/list/\d+-\d+\.html)">\s*<script[^>]*>document\.write\(d\(\'([A-Za-z0-9+/=]+)\'\)\);</script>', dd_html):
                 name = self._decode_b64(b64_name)
                 name = re.sub(r'<[^>]+>', '', name).strip()
-                if not name or name in seen: continue
+                if not name or name in seen or '萝莉' in name: continue
                 seen.add(name)
                 tid = href.split('/')[-1].split('-')[0]
                 cats.append({'type_id': tid, 'type_name': name})
@@ -293,51 +326,62 @@ class Spider(BaseSpider):
             })
         return items
 
-    def _get_list(self, tid, page):
+    def _get_list(self, tid, page, deadline=None):
         url = f'{self.host}/list/{tid}-{page}.html'
-        html = self._fetch(url, referer=f'{self.host}/list/{tid}-1.html')
-        if not html: return []
-        return self._parse_list(html)
+        html = self._fetch(url, referer=f'{self.host}/list/{tid}-1.html', deadline=deadline)
+        if not html: return [], ''
+        return self._parse_list(html), html
 
     # ----- 首页（返回分类列表）-----
     def homeContent(self, filter):
         try:
-            text = self._fetch(self.host)
+            deadline = time.time() + 11
+            text = self._fetch(self.host, deadline=deadline)
             if text and self._categories_cache is None:
                 self._load_categories(text)
-            cats = self._categories_cache or []
+            cats = self._categories_cache or list(self._FALLBACK_CATS)
+            lst = self._parse_list(text) if text else []
+            if not lst and deadline - time.time() > 2:
+                # 首页被拦（系统信息页）时列表页常还能通：静态分类 + 首类列表兜底
+                lst, _ = self._get_list(cats[0]['type_id'], 1, deadline=deadline)
             return {
                 'class': cats,
                 'filters': {},
                 'type': '影视',
-                'list': [],
-                'page': 1, 'pagecount': 1, 'limit': 0, 'total': 0
+                'list': lst or [self._diag(self._last_err)],
+                'page': 1, 'pagecount': 1, 'limit': len(lst), 'total': len(lst)
             }
         except Exception as e:
             self._log(f'homeContent 异常: {e}')
-            return {'class':[],'filters':{},'type':'影视','list':[],'page':1,'pagecount':1,'limit':0,'total':0}
+            return {'class':[{'type_id':'diag','type_name':'⚠️诊断'}],'filters':{},'type':'影视',
+                    'list':[self._diag(str(e)[:60])],'page':1,'pagecount':1,'limit':1,'total':1}
 
     def homeVideoContent(self):
-        return {'list': []}
+        text = self._fetch(self.host)
+        lst = self._parse_list(text) if text else []
+        return {'list': lst or [self._diag(self._last_err)]}
 
     # ----- 分类内容 -----
     def categoryContent(self, tid, pg, filter, extend):
         try:
             page = int(pg) if pg else 1
-            items = self._get_list(tid, page)
+            if str(tid) == 'diag':
+                return {'list': [self._diag(self._last_err)], 'page': 1, 'pagecount': 1, 'limit': 1, 'total': 1}
+            items, html = self._get_list(tid, page)  # 同一页只抓一次（旧版抓两遍）
             total_page = page + 1
-            if page == 1:
-                html = self._fetch(f'{self.host}/list/{tid}-1.html')
-                if html:
-                    pages = re.findall(r'/list/\d+-(\d+)\.html', html)
-                    if pages: total_page = max(int(p) for p in pages)
+            if page == 1 and html:
+                pages = re.findall(r'/list/\d+-(\d+)\.html', html)
+                if pages: total_page = max(int(p) for p in pages)
+            if not items and page == 1:
+                return {'list': [self._diag(self._last_err)], 'page': 1, 'pagecount': 1, 'limit': 1, 'total': 1}
             return {'list': items, 'page': page, 'pagecount': total_page, 'limit': len(items), 'total': total_page * len(items)}
         except Exception as e:
             self._log(f'categoryContent 异常: {e}')
-            return {'list': [], 'page': 1, 'pagecount': 1, 'limit': 0, 'total': 0}
+            return {'list': [self._diag(str(e)[:60])], 'page': 1, 'pagecount': 1, 'limit': 1, 'total': 1}
 
     # ----- 详情解析（复用原逻辑）-----
     def _fetch_detail(self, vid):
+        deadline = time.time() + 13  # 4 种详情路径+play.php 共享总时限
         urls = [
             f'{self.host}/video/{vid}.html',
             f'{self.host}/v/{vid}.html',
@@ -345,8 +389,10 @@ class Spider(BaseSpider):
             f'{self.host}/detail/{vid}.html',
         ]
         for url in urls:
+            if deadline - time.time() < 1.5:
+                break
             self._log(f'获取详情: {url}')
-            html = self._fetch(url, referer=self.host)
+            html = self._fetch(url, referer=self.host, retries=1, deadline=deadline)
             if html and ('video' in html or 'play' in html or 'm3u8' in html or 'mp4' in html or 'iframe' in html or 'source_id' in html):
                 detail = self._parse_detail(html, vid, url)
                 if detail and detail.get('vod_play_url'):
@@ -357,8 +403,14 @@ class Spider(BaseSpider):
             f'{self.host}/play.php?source_id={vid}',
         ]
         for try_url in try_urls:
+            if deadline - time.time() < 1.5:
+                break
             self._log(f'尝试直接 play.php: {try_url}')
-            r = self.session.get(try_url, headers=self._get_headers(self.host), timeout=10)
+            try:
+                r = self.session.get(try_url, headers=self._get_headers(self.host),
+                                     timeout=max(1.0, min(6.0, deadline - time.time())))
+            except Exception:
+                continue
             if r.status_code == 200 and r.text:
                 try:
                     data = json.loads(r.text)
@@ -447,12 +499,20 @@ class Spider(BaseSpider):
     def detailContent(self, ids):
         try:
             vid = str(ids[0] if isinstance(ids, list) else ids)
+            if vid.startswith('diag@'):
+                v = self._diag(); v['vod_play_from'] = '诊断'; v['vod_play_url'] = '提示$' + self.host + '/'
+                return {'list': [v]}
             detail = self._fetch_detail(vid)
-            if not detail: return {'list': []}
+            if not detail:
+                v = self._diag(self._last_err); v['vod_id'] = vid
+                v['vod_play_from'] = '诊断'; v['vod_play_url'] = '提示$' + self.host + '/'
+                return {'list': [v]}
             return {'list': [detail]}
         except Exception as e:
             self._log(f'detailContent 异常: {e}')
-            return {'list': []}
+            v = self._diag(str(e)[:60]); v['vod_play_from'] = '诊断'
+            v['vod_play_url'] = '提示$' + self.host + '/'
+            return {'list': [v]}
 
     def playerContent(self, flag, id, vipFlags=None):
         try:
@@ -470,7 +530,7 @@ class Spider(BaseSpider):
                 parsed = urlparse(id)
                 if parsed.netloc:
                     referer = f'{parsed.scheme}://{parsed.netloc}/'
-            return {
+            out = {
                 'parse': 0,
                 'url': id,
                 'header': {
@@ -478,6 +538,9 @@ class Spider(BaseSpider):
                     'User-Agent': 'Mozilla/5.0',
                 }
             }
+            if id and '.m3u8' not in id and '.mp4' not in id:
+                out['format'] = 'hls'  # play.php 本身回 m3u8 清单，无后缀须标明
+            return out
         except Exception as e:
             self._log(f'playerContent 异常: {e}')
             return {'parse': 0, 'url': '', 'header': {}}
@@ -489,7 +552,10 @@ class Spider(BaseSpider):
             url = f'{self.host}/search.php?content={quote(key)}&type=1&page={page}'
             html = self._fetch(url, referer=self.host)
             items = self._parse_list(html) if html else []
+            if not items and page == 1:
+                return {'list': [self._diag('没搜到「%s」，也可能是站点没返回。%s' % (key, self._last_err))],
+                        'page': 1, 'pagecount': 1, 'limit': 1, 'total': 1}
             return {'list': items, 'page': page, 'pagecount': page+1, 'limit': len(items), 'total': page*len(items)}
         except Exception as e:
             self._log(f'searchContent 异常: {e}')
-            return {'list': [], 'page': 1, 'pagecount': 1, 'limit': 0, 'total': 0}
+            return {'list': [self._diag(str(e)[:60])], 'page': 1, 'pagecount': 1, 'limit': 1, 'total': 1}

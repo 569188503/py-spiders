@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 #神秘
 import re
+import time
 import urllib.parse
 from base.spider import Spider as BaseSpile
 import requests
@@ -35,15 +36,26 @@ class Spider(BaseSpile):
             "Accept-Language": "zh-CN,zh;q=0.9",
         }
         self.cache = {}
+        self._last_err = ""
+        self._deadline = 0
 
-    def get(self, url):
+    def _diag(self, why=""):
+        return {"vod_id": "diag@shenmi", "vod_name": "⚠️ 暂无内容（点开看原因）", "vod_pic": "",
+                "vod_remarks": "诊断",
+                "vod_content": "神秘电影没返回数据。%s 常见原因：移动网络打不开 h4ivs.sm431.vip、"
+                               "站点临时故障。换网络/挂 VPN 后重试；一直不行说明域名已轮换，需更新源。" % why}
+
+    def get(self, url, timeout=8):
+        if getattr(self, "_deadline", 0):
+            timeout = max(1.0, min(timeout, self._deadline - time.time()))
         try:
-            r = requests.get(url, headers=self.headers, timeout=15)
+            r = requests.get(url, headers=self.headers, timeout=timeout)
             r.raise_for_status()
             r.encoding = "utf-8"
             return r.text
-        except:
-            return "神秘电影"
+        except Exception as e:
+            self._last_err = "%s: %s" % (type(e).__name__, str(e)[:80])
+            return ""
 
     def img_url(self, url):
         """格式化图片URL"""
@@ -53,6 +65,15 @@ class Spider(BaseSpile):
             url = "https:" + url
         elif url.startswith("/"):
             url = self.image_host + url
+        try:
+            base = self.getProxyUrl() or ""
+        except Exception:
+            base = ""
+        if str(base).startswith("http"):
+            import base64 as _b64
+            sep = "&" if "?" in base else "?"
+            return (base + sep + "type=img&url="
+                    + _b64.urlsafe_b64encode(url.encode()).decode() + "&f=cover.jpg")
         return f"{url}@User-Agent={self.headers['User-Agent']}@Referer={self.host}/"
 
     def parse(self, el):
@@ -131,8 +152,9 @@ class Spider(BaseSpile):
         }
 
     def homeVideoContent(self):
+        self._deadline = time.time() + 11
         if not (html := self.get(self.host)):
-            return {"list": []}
+            return {"list": [self._diag(self._last_err)]}
         
         soup = BeautifulSoup(html, "html.parser")
         videos = [v for v in (self.parse(el) for el in soup.select(".vodbox, .stui-vodlist__box, .vodlist__box, .video-card, .item")) if v]
@@ -140,17 +162,18 @@ class Spider(BaseSpile):
         if not videos:
             videos = [{"vod_id": v, "vod_name": "未知标题", "vod_pic": self.img_url(f"{self.image_host}/{v}.jpg"), "vod_remarks": ""} 
                      for v in re.findall(r'\[]\(/vid/(\d+)\.html\)', html)]
-        
-        return {"list": videos}
+        return {"list": videos or [self._diag(self._last_err)]}
 
     def categoryContent(self, tid, pg, filter, extend):
+        self._deadline = time.time() + 11
         if tid == "0":
             url = self.host if int(pg) == 1 else f"{self.host}/page/{pg}.html"
         else:
             url = f"{self.host}/list/{tid}.html" if int(pg) == 1 else f"{self.host}/list/{tid}/{pg}.html"
         
         if not (html := self.get(url)):
-            return {"list": [], "page": pg, "pagecount": 1, "limit": 30, "total": 0}
+            lst = [self._diag(self._last_err)] if int(pg) == 1 else []
+            return {"list": lst, "page": pg, "pagecount": 1, "limit": 30, "total": len(lst)}
         
         soup = BeautifulSoup(html, "html.parser")
         videos = [v for v in (self.parse(el) for el in soup.select(".vodbox, .stui-vodlist__box, .vodlist__box, .video-card, .item")) if v]
@@ -160,7 +183,8 @@ class Spider(BaseSpile):
                      for v in re.findall(r'\[]\(/vid/(\d+)\.html\)', html)]
         
         last = max([int(m.group(1)) for a in soup.select("a[href*='list/']") if (m := re.search(r"/list/\d+/(\d+)\.html", a.get("href", "")))], default=int(pg))
-        
+        if not videos and int(pg) == 1:
+            videos = [self._diag("列表页打开了但没解析到卡片，站点结构可能变了。")]
         return {"list": videos, "page": pg, "pagecount": max(last, 1), "limit": 30, "total": 99999}
 
     def searchContent(self, key, quick, pg="1"):
@@ -170,11 +194,15 @@ class Spider(BaseSpile):
             params["page"] = pg
         
         html = ""
+        deadline = time.time() + 11
         for method in [requests.get, requests.post]:
+            remain = deadline - time.time()
+            if remain < 1.5:
+                break
             try:
                 r = method(url, params=params if method == requests.get else None, 
                           data=params if method == requests.post else None, 
-                          headers=self.headers, timeout=15)
+                          headers=self.headers, timeout=max(1.0, min(7.0, remain)))
                 r.raise_for_status()
                 r.encoding = "utf-8"
                 html = r.text
@@ -183,7 +211,7 @@ class Spider(BaseSpile):
                 continue
         
         if not html:
-            return {"list": []}
+            return {"list": [self._diag(self._last_err)] if int(pg) == 1 else []}
         
         soup = BeautifulSoup(html, "html.parser")
         videos = [v for v in (self.parse(el) for el in soup.select(".vodbox, .stui-vodlist__box, .vodlist__box, .video-card, .item")) if v]
@@ -194,18 +222,25 @@ class Spider(BaseSpile):
         
         last = max([int(m.group(1)) for a in soup.select("a[href*='so.html'], .pagination a, .page-link") 
                    if (m := re.search(r"[?&]page=(\d+)", a.get("href", "")))], default=int(pg))
-        
+        if not videos and int(pg) == 1:
+            videos = [self._diag("没搜到「%s」，也可能是站点没返回。" % key)]
         return {"list": videos, "page": pg, "pagecount": max(last, 1), "limit": 30, "total": 99999}
 
     def detailContent(self, ids):
+        self._deadline = time.time() + 11
         vid = ids[0]
+        if not str(vid).isdigit():
+            v = self._diag(); v["vod_play_from"] = "诊断"; v["vod_play_url"] = "提示$" + self.host + "/"
+            return {"list": [v]}
         if not (html := self.get(f"{self.host}/vid/{vid}.html")):
-            return {"list": []}
+            v = self._diag(self._last_err); v["vod_id"] = vid
+            v["vod_play_from"] = "诊断"; v["vod_play_url"] = "提示$" + self.host + "/"
+            return {"list": [v]}
         
         soup = BeautifulSoup(html, "html.parser")
         
         # 标题
-        title = self.get_title(vid)
+        title = self.cache.get(vid)  # 不再为标题多抓一次首页
         if not title:
             if t := soup.find('title'):
                 title = re.sub(r'\s*[-_|]\s*.{0,20}$', '', t.get_text(strip=True)).strip()
@@ -249,7 +284,21 @@ class Spider(BaseSpile):
         return {"parse": 0, "url": f"{self.video_host}/{vid}/hls/index.m3u8", "header": self.headers}
 
     def localProxy(self, param):
-        return {"code": 404, "content": ""}
+        # proxy 别名：封面懒加载（列表封面仍直连带 @头，这里给壳的代理入口兜底）
+        try:
+            p = param if isinstance(param, dict) else {}
+            url = str(p.get("url") or p.get("u") or "")
+            if url and not url.startswith("http"):
+                import base64 as _b64
+                url = _b64.urlsafe_b64decode(url + "=" * (-len(url) % 4)).decode("utf-8", "ignore")
+            if not url.startswith("http"):
+                return [404, "text/plain", b""]
+            r = requests.get(url, headers=self.headers, timeout=8)
+            if r.status_code != 200:
+                return [r.status_code, "text/plain", b""]
+            return [200, r.headers.get("Content-Type", "image/jpeg"), r.content]
+        except Exception:
+            return [502, "text/plain", b""]
 
     def isVideoFormat(self, url):
         return ".m3u8" in url.lower()

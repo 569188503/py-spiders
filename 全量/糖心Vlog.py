@@ -2,6 +2,8 @@
 
 import sys
 import re
+import time
+import threading
 import json
 import base64
 from html import unescape
@@ -23,7 +25,7 @@ class Spider(Spider):
     app_host = "https://tangxinvlog.app"
     app_rss = "https://tangxinvlog.app/zh-tw/rss.xml"
     app_cdn = "https://t.5gcdn.xyz/videos"
-    timeout = 25
+    timeout = 8
     headers = {
         "User-Agent": "Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,*/*;q=0.9",
@@ -35,6 +37,7 @@ class Spider(Spider):
             super().__init__()
         except Exception:
             pass
+        self._last_err = ""
         self.session = requests.Session() if requests else None
         if self.session:
             self.session.headers.update(self.headers)
@@ -67,21 +70,47 @@ class Spider(Spider):
     def manualVideoCheck(self):
         return False
 
-    def _get(self, value, referer=None):
-        if not self.session:
+    def _diag(self, why=""):
+        return {"vod_id": "diag@tangxin", "vod_name": "⚠️ 暂无内容（点开看原因）", "vod_pic": "",
+                "vod_remarks": "诊断",
+                "vod_content": "糖心Vlog 没返回数据。%s 常见原因：移动网络打不开 tangxinvlog.pro/.app"
+                               "（本站常要挂 VPN）。换网络/挂 VPN 后重试；一直不行说明域名已轮换，需更新源。" % why}
+
+    def _get(self, value, referer=None, deadline=None):
+        if not requests:
             return None
-        url = value if str(value).startswith("http") else urljoin(self.host + "/", str(value).lstrip("/"))
+        deadline = deadline or (time.time() + 11)
+        rel = not str(value).startswith("http")
+        url = value if not rel else urljoin(self.host + "/", str(value).lstrip("/"))
+        urls = [url]
+        if rel:  # .pro/.app 同站双域名并行竞速，谁先回 200 用谁
+            for h in (self.host, self.app_host):
+                u = urljoin(h + "/", str(value).lstrip("/"))
+                if u not in urls:
+                    urls.append(u)
         headers = dict(self.headers)
         headers["Referer"] = referer or self.host + "/"
-        for _ in range(2):
+        box = {}
+        def worker(u):
             try:
-                r = self.session.get(url, headers=headers, timeout=self.timeout, verify=False)
-                if r.status_code == 200:
+                remain = deadline - time.time()
+                if remain < 1.0:
+                    return
+                r = requests.get(u, headers=headers, timeout=max(1.0, min(7.0, remain)), verify=False)
+                if r.status_code == 200 and r.text:
                     r.encoding = "utf-8"
-                    return r
-            except Exception:
-                continue
-        return None
+                    box.setdefault("r", r)
+            except Exception as e:
+                box.setdefault("err", "%s: %s" % (type(e).__name__, str(e)[:60]))
+        # 主域优先，备用域只在主域失败后兜底（.app 同路径多为 404，并行竞速只会双倍打站）
+        for u in urls:
+            if deadline - time.time() < 1.5:
+                break
+            worker(u)
+            if "r" in box:
+                break
+        self._last_err = box.get("err", "")
+        return box.get("r")
 
     @staticmethod
     def _clean(value):
@@ -91,8 +120,12 @@ class Spider(Spider):
         if not url or not url.startswith("http"):
             return url
         try:
+            base = self.getProxyUrl() or ""
+            if not str(base).startswith("http"):
+                return url  # 无代理的壳直接给原图，别拼成 &url= 坏图
             encoded = base64.urlsafe_b64encode(url.encode("utf-8")).decode("ascii")
-            return self.getProxyUrl() + "&url=" + encoded + "&type=img"
+            sep = "&" if "?" in base else "?"
+            return base + sep + "url=" + encoded + "&type=img&f=cover.jpg"
         except Exception:
             return url
 
@@ -147,7 +180,8 @@ class Spider(Spider):
 
     def homeVideoContent(self):
         r = self._get("/")
-        return {"list": self._parse_video_cards(r.text if r else "", r.url if r else self.host)}
+        lst = self._parse_video_cards(r.text if r else "", r.url if r else self.host)
+        return {"list": lst or [self._diag(self._last_err)]}
 
     def categoryContent(self, tid, pg, filter=False, extend=None):
         page = max(1, int(pg or 1))
@@ -159,6 +193,9 @@ class Spider(Spider):
             path = "/videos/" if page == 1 else "/videos/%d/" % page
             r = self._get(path)
             items = self._parse_video_cards(r.text if r else "", r.url if r else self.host)
+        if not items and page == 1:
+            items = [self._diag(self._last_err)]
+            return {"list": items, "page": page, "pagecount": page, "limit": 24, "total": 1}
         return {
             "list": items,
             "page": page,
@@ -170,9 +207,14 @@ class Spider(Spider):
     def detailContent(self, ids):
         """详情页 - 支持视频和博主"""
         value = str(ids[0] if isinstance(ids, (list, tuple)) and ids else ids or "").strip()
+        if value.startswith("diag@"):
+            v = self._diag(); v["vod_play_from"] = "诊断"; v["vod_play_url"] = "提示$" + self.host + "/"
+            return {"list": [v]}
         r = self._get(value)
         if not r or not r.text:
-            return {"list": []}
+            v = self._diag(self._last_err); v["vod_id"] = value
+            v["vod_play_from"] = "诊断"; v["vod_play_url"] = "提示$" + self.host + "/"
+            return {"list": [v]}
         text = r.text
 
         # ========== 博主详情 ==========
@@ -291,8 +333,8 @@ class Spider(Spider):
                 "vod_name": title or "未知视频",
                 "vod_pic": pic,
                 "vod_content": desc,
-                "vod_play_from": "糖心直链",
-                "vod_play_url": "正片$" + play if play else "",
+                "vod_play_from": "糖心直链" if play else "诊断",
+                "vod_play_url": "正片$" + play if play else "提示$" + self.host + "/",
             }]
         }
 
@@ -305,8 +347,9 @@ class Spider(Spider):
         ]
         if page > 1:
             paths = [p + ("&page=" if "?" in p else "?page=") + str(page) for p in paths]
-        for path in paths:
-            r = self._get(path)
+        deadline = time.time() + 13
+        for path in paths[:1]:  # 站内搜索基本是死的，只试一条，给 RSS 兜底留够预算
+            r = self._get(path, deadline=min(deadline, time.time() + 5))
             if r and r.text:
                 items = self._parse_video_cards(r.text, r.url)
                 if items:
@@ -320,16 +363,22 @@ class Spider(Spider):
         # .pro 站内搜索是死的（实测任何词都 0 结果），且本站无 RSS/sitemap；
         # 用 .app 的 RSS（全站 10859 条，同一套内容）做子串搜索兜底。
         # 结果 vod_id 为 .app 详情页地址，detailContent 直接走 JSON-LD 拿直连 m3u8。
-        items = self._rss_search(key)
+        items = self._rss_search(key, deadline)
+        if not items and page == 1:
+            items = [self._diag("没搜到「%s」，也可能是站点没返回。" % key)]
         return {"list": items, "page": page, "pagecount": page, "limit": len(items), "total": len(items)}
 
-    def _rss_search(self, key):
+    def _rss_search(self, key, deadline=None):
         """用 tangxinvlog.app 的 RSS 做全站子串搜索（标题或简介含关键词即命中，最多 50 条）。"""
         k = str(key or "").strip().lower()
         if not k or not self.session:
             return []
         try:
-            r = self.session.get(self.app_rss, headers=self.headers, timeout=25, verify=False)
+            remain = (deadline - time.time()) if deadline else 10
+            if remain < 1.5:
+                return []
+            r = self.session.get(self.app_rss, headers=self.headers,
+                                 timeout=max(1.0, min(10.0, remain)), verify=False)
             if r.status_code != 200:
                 return []
             r.encoding = "utf-8"
@@ -400,7 +449,7 @@ class Spider(Spider):
             r = self.session.get(
                 url,
                 headers={"User-Agent": self.headers["User-Agent"], "Referer": self.host + "/"},
-                timeout=self.timeout,
+                timeout=8,
                 verify=False
             )
             if r.status_code != 200:

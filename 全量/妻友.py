@@ -5,6 +5,8 @@
 # 封面: TVBox 本地代理解密 (原站图前 100 字节 XOR 加密); 取不到代理时退回用户自建 Worker 直链
 # 搜索: 暂无公开搜索接口, 对推荐前 3 页做本地关键词过滤
 import base64
+import http.client
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import hmac
 import json
@@ -308,6 +310,18 @@ class Spider(_BaseSpider):
         self._api_min_interval = 2.0
         self._category_cache = {}
         self._detail_cache = {}
+        self._dl = 0
+
+    def _begin(self, budget=12, soft=False):
+        # 入口强制重置(上一调用的剩余预算不能截断本次); 内部 soft 不重置
+        if soft and getattr(self, "_dl", 0) > time.time():
+            return
+        self._dl = time.time() + budget
+    def _remain(self):
+        dl = getattr(self, "_dl", 0)
+        return max(0.0, dl - time.time()) if dl else 12.0
+    def _to(self, cap=6):
+        return min(cap, max(1.0, self._remain()))
 
     def getName(self):
         return "妻友"
@@ -331,9 +345,11 @@ class Spider(_BaseSpider):
         return {"class": [{"type_id": item["type_id"], "type_name": item["type_name"]} for item in CATEGORIES], "filters": {}}
 
     def homeVideoContent(self):
+        self._begin(12)
         return self.categoryContent("342081", 1, False, {})
 
     def categoryContent(self, tid, pg, filter=False, extend=None):
+        self._begin(12)
         category = CATEGORY_BY_ID.get(str(tid))
         if not category:
             return _diagnostic("不支持的分类")
@@ -346,6 +362,8 @@ class Spider(_BaseSpider):
         try:
             data = self._api("/api/app/media/home", "POST", {"id": int(tid), "sort": 0, "pageNum": page, "pageSize": 20})
             items = data.get("mediaList") or []
+            if not items and page <= 1:
+                return _diagnostic("分类接口无内容：域名/网络异常或该分类暂无，稍后重试")
             result = {"list": [self._summary(it) for it in items], "page": page, "pagecount": page + (1 if items else 0), "limit": len(items), "total": len(items)}
             self._category_cache[cache_key] = (time.time(), result)
             return result
@@ -353,6 +371,7 @@ class Spider(_BaseSpider):
             return _diagnostic(self._public_error(error))
 
     def detailContent(self, ids):
+        self._begin(12)
         vid = str(ids[0] if isinstance(ids, (list, tuple)) else ids)
         if not re.fullmatch(r"\d+", vid):
             return _diagnostic("无效影片 ID")
@@ -379,6 +398,7 @@ class Spider(_BaseSpider):
             return _diagnostic(self._public_error(error))
 
     def searchContent(self, key, quick=False, pg=1):
+        self._begin(13)
         keyword = str(key or "").strip()
         if not keyword:
             return {"list": [], "page": 1, "pagecount": 1, "limit": 0, "total": 0}
@@ -405,11 +425,14 @@ class Spider(_BaseSpider):
                             break
                 if len(matched) >= 20 or not items:
                     break
+            if not matched:
+                return _diagnostic("未找到「%s」：搜索只扫推荐前3页，换词或稍后重试" % keyword)
             return {"list": [self._summary(it) for it in matched], "page": 1, "pagecount": 1, "limit": len(matched), "total": len(matched)}
         except Exception as error:
             return _diagnostic(self._public_error(error))
 
     def playerContent(self, flag, id, vipFlags=None):
+        self._begin(12)
         video_url = urllib.parse.unquote(str(id or "")).strip()
         if not video_url or not re.fullmatch(r"[A-Za-z0-9_\-/]+\.m3u8", video_url):
             return {"parse": 1, "url": "", "header": {}, "msg": "无效播放地址"}
@@ -420,6 +443,7 @@ class Spider(_BaseSpider):
             return {"parse": 1, "url": "", "header": {}, "msg": self._public_error(error)}
 
     def localProxy(self, params):
+        self._begin(10)
         params = params or {}
         if params.get("type") != "qiyou_cover":
             return [403, "text/plain; charset=utf-8", b"not used"]
@@ -436,8 +460,11 @@ class Spider(_BaseSpider):
                     "Accept": "image/*",
                 })
                 ctx = self._ssl_context or ssl.create_default_context()
-                with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
-                    body = resp.read(8 * 1024 * 1024 + 1)
+                with urllib.request.urlopen(req, timeout=self._to(6), context=ctx) as resp:
+                    try:
+                        body = resp.read(8 * 1024 * 1024 + 1)
+                    except http.client.IncompleteRead as e:
+                        body = e.partial or b""  # chunked 截断: 用已收到的部分
                     if resp.status == 200 and len(body) <= 8 * 1024 * 1024 and body:
                         data = body
                         break
@@ -468,17 +495,23 @@ class Spider(_BaseSpider):
             self._login()
 
     def _login(self):
+        # 串行逐域名 (并行游客注册易触发服务端限流/断连, 实测 RemoteDisconnected);
+        # 每域名短超时 + 12s 共享总时限封顶, 不再 3轮×8域名×10s 叠乘
         last_error = None
-        for attempt in range(3):
-            for host in API_HOSTS:
-                try:
-                    self._base_url = host
-                    self._login_once(host)
-                    return
-                except Exception as error:
-                    last_error = error
-            time.sleep(1)
-        raise ProtocolError("登录失败") from last_error
+        hosts = [self._base_url] + [h for h in API_HOSTS if h != self._base_url]
+        for host in hosts:
+            if self._remain() < 1.5:
+                break
+            try:
+                tok = self._login_once(host)
+            except Exception as error:
+                last_error = error
+                continue
+            if tok:
+                self._token = tok
+                self._base_url = host
+                return
+        raise ProtocolError("登录失败/超时（总时限内未连上任一域名）") from last_error
 
     def _login_once(self, base_url):
         session = _session_string(self._sid)
@@ -499,8 +532,11 @@ class Spider(_BaseSpider):
             },
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=self._timeout, context=self._ssl_context) as response:
-            raw = response.read(1024 * 1024 + 1)
+        with urllib.request.urlopen(request, timeout=self._to(4), context=self._ssl_context) as response:
+            try:
+                raw = response.read(1024 * 1024 + 1)
+            except http.client.IncompleteRead as e:
+                raw = e.partial or b""
             if response.status != 200 or len(raw) > 1024 * 1024:
                 raise ProtocolError("登录请求失败")
         try:
@@ -520,8 +556,7 @@ class Spider(_BaseSpider):
         token = data.get("token") or payload.get("token") or ""
         if not isinstance(token, str) or not token:
             raise ProtocolError("登录未返回 token")
-        self._token = token
-        self._base_url = base_url
+        return token
 
     def _api(self, path, method, body_obj):
         self._ensure_login()
@@ -532,7 +567,9 @@ class Spider(_BaseSpider):
             except ProtocolError as error:
                 if "code 1000" in str(error) and attempt < 2:
                     last_error = error
-                    time.sleep(2 * (attempt + 1))
+                    if self._remain() < 3:
+                        raise
+                    time.sleep(min(2 * (attempt + 1), max(0, self._remain() - 2)))
                     continue
                 raise
         raise last_error
@@ -541,6 +578,8 @@ class Spider(_BaseSpider):
         hosts = [self._base_url] + [h for h in API_HOSTS if h != self._base_url]
         last_error = None
         for host in hosts:
+            if self._remain() < 1.5:
+                break
             try:
                 return self._api_once(host, path, method, body_obj)
             except urllib.error.HTTPError as error:
@@ -552,12 +591,20 @@ class Spider(_BaseSpider):
             except (urllib.error.URLError, ssl.SSLError, TimeoutError, ConnectionError) as error:
                 last_error = error
                 continue
-        raise ProtocolError("API 网络连接失败") from last_error
+            except ProtocolError as error:
+                if "code 1000" in str(error) or "总时限" in str(error):
+                    raise
+                # 该域名返回无效/解密失败/HTTP 错误: 换下一个域名继续, 别一挂全挂
+                last_error = error
+                continue
+        raise ProtocolError("API 无可用域名：" + (str(last_error) if last_error else "网络连接失败")) from last_error
 
     def _api_once(self, base_url, path, method, body_obj):
         now = time.time()
         wait = self._api_min_interval - (now - self._last_api_time)
         if wait > 0:
+            if wait >= self._remain() - 1:
+                raise ProtocolError("请求超时（总时限）")
             time.sleep(wait)
         self._last_api_time = time.time()
         session = _session_string(self._sid)
@@ -574,8 +621,11 @@ class Spider(_BaseSpider):
             "qiyou.authRequestCredentialScope": "transitionOrigin",
         }
         request = urllib.request.Request(base_url + path, data=body, headers=headers, method=method)
-        with urllib.request.urlopen(request, timeout=self._timeout, context=self._ssl_context) as response:
-            raw = response.read(4 * 1024 * 1024 + 1)
+        with urllib.request.urlopen(request, timeout=self._to(8), context=self._ssl_context) as response:
+            try:
+                raw = response.read(4 * 1024 * 1024 + 1)
+            except http.client.IncompleteRead as e:
+                raw = e.partial or b""  # chunked 截断整页被丢是列表0条根因, 用 partial 继续解密
             if len(raw) > 4 * 1024 * 1024:
                 raise ProtocolError("API 响应过大")
             if response.status != 200:
@@ -634,7 +684,7 @@ class Spider(_BaseSpider):
             except Exception:
                 proxy_base = ""
             if proxy_base:
-                pic = proxy_base + "&do=py&type=qiyou_cover&url=" + urllib.parse.quote(cover, safe="")
+                pic = proxy_base + "&do=py&type=qiyou_cover&url=" + urllib.parse.quote(cover, safe="") + "&f=cover.jpg"
             else:
                 pic = IMG_WORKER + cover
         remarks = [part for part in (_dur(item.get("playTime")), _views(item.get("watchTimes"))) if part]

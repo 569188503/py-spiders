@@ -5,13 +5,16 @@ import json
 import re
 import requests
 import base64
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import unquote, quote, urljoin, urlparse
 from base.spider import Spider
 
 sys.path.append("..")
 
 # ---------- 站点配置 ----------
-xurl = "https://bkpk82.baokuanpk.cc"
+HOSTS = ["https://bkpk82.baokuanpk.cc", "https://www.baokuanpk.cc", "https://baokuanpk.cc"]
+xurl = HOSTS[0]
 api_url = xurl + "/api.php/provide/vod/"
 
 headerx = {
@@ -54,15 +57,100 @@ HOT_TAGS = [
 ]
 
 class Spider(Spider):
+    host = xurl
+    use_api = False
+    _api_checked = False
+    _dl = 0
+
     def getName(self):
         return "爆款片库"
 
-    def init(self, extend):
+    def init(self, extend=""):
+        # init 轻量: API 探测懒加载; ext 可传活域名
         self.host = xurl
+        try:
+            h = ""
+            if isinstance(extend, str) and extend.strip().startswith("{"):
+                h = (json.loads(extend) or {}).get("host") or ""
+            elif isinstance(extend, str) and extend.startswith("http"):
+                h = extend
+            if h:
+                self._set_host(h.rstrip("/"))
+        except Exception:
+            pass
         self.session = requests.Session()
         self.session.headers.update(headerx)
         self.use_api = False
-        self._check_api_available()
+        self._api_checked = False
+        self._dl = 0
+
+    def _set_host(self, h):
+        global xurl, api_url
+        self.host = h
+        xurl = h
+        api_url = h + "/api.php/provide/vod/"
+
+    def _begin(self, budget=12, soft=False):
+        # 入口强制重置(上一调用的剩余预算不能截断本次); 内部 soft 不重置
+        if soft and getattr(self, "_dl", 0) > time.time():
+            return
+        self._dl = time.time() + budget
+    def _remain(self):
+        dl = getattr(self, "_dl", 0)
+        return max(0.0, dl - time.time()) if dl else 12.0
+    def _diag(self, msg, pg=1):
+        return {'list': [{'vod_id': 'diagnostic', 'vod_name': '⚠ 爆片库 暂无内容/加载失败',
+                'vod_pic': '', 'vod_remarks': msg}], 'page': pg, 'pagecount': 1, 'limit': 1, 'total': 1}
+    @staticmethod
+    def _clean_list(lst):
+        for v in lst or []:
+            if isinstance(v, dict) and str(v.get('vod_pic') or '').startswith('data:'):
+                v['vod_pic'] = ''
+        return lst
+
+    def _req_one(self, url):
+        try:
+            r = requests.get(url, headers=headerx, timeout=min(8, max(1, self._remain())))
+            return r if r.status_code == 200 and len(r.text) >= 200 else None
+        except Exception:
+            return None
+
+    def _req(self, url, headers=None, timeout=8):
+        """站点请求统一出口: 主域名一次, 失败时其余候选并行竞速同一路径, 真实页胜出并记住。"""
+        r = self._req_one(url)
+        if r is not None:
+            return r
+        path = None
+        for h in HOSTS + [self.host]:
+            if url.startswith(h):
+                path = url[len(h):] or "/"
+                break
+        if path is None:
+            return None
+        alts = [h for h in HOSTS if not url.startswith(h)]
+        if not alts or self._remain() < 1:
+            return None
+        ex = ThreadPoolExecutor(max_workers=len(alts))
+        try:
+            futs = {ex.submit(self._req_one, h + path): h for h in alts}
+            for fut in as_completed(futs, timeout=max(1, self._remain())):
+                try:
+                    r = fut.result()
+                except Exception:
+                    r = None
+                if r is not None and ('vod' in r.text or '"code"' in r.text):
+                    self._set_host(futs[fut])
+                    return r
+        except Exception:
+            pass
+        finally:
+            ex.shutdown(wait=False)
+        return None
+
+    def _ensure_api(self):
+        if not self._api_checked:
+            self._api_checked = True
+            self._check_api_available()
 
     def isVideoFormat(self, url):
         pass
@@ -74,8 +162,8 @@ class Spider(Spider):
     def _check_api_available(self):
         try:
             test_url = api_url + "?ac=list&t=1&pg=1"
-            res = requests.get(test_url, headers=headerx, timeout=5)
-            if res.status_code == 200:
+            res = self._req(test_url)
+            if res is not None and res.status_code == 200:
                 data = res.json()
                 if data.get('code') == 1 and data.get('list'):
                     self.use_api = True
@@ -87,14 +175,16 @@ class Spider(Spider):
 
     # ========== 首页视频 ==========
     def homeVideoContent(self):
-        if self.use_api:
-            return self._api_home_video()
-        return self._html_home_video()
+        self._begin(12)
+        self._ensure_api()
+        r = self._api_home_video() if self.use_api else self._html_home_video()
+        self._clean_list(r.get('list'))
+        return r if r.get('list') else self._diag('首页无返回：域名/网络异常，稍后重试或检查 VPN')
 
     def _api_home_video(self):
         videos = []
         try:
-            res = requests.get(api_url + "?ac=list&pg=1", headers=headerx, timeout=10)
+            res = self._req(api_url + "?ac=list&pg=1", headers=headerx, timeout=10)
             data = res.json()
             if data.get('code') == 1:
                 for item in data.get('list', [])[:30]:
@@ -112,7 +202,7 @@ class Spider(Spider):
     def _html_home_video(self):
         videos = []
         try:
-            res = requests.get(xurl + '/bb/', headers=headerx, timeout=10)
+            res = self._req(self.host + '/bb/', headers=headerx, timeout=10)
             res.encoding = "utf-8"
             html = res.text
             if len(html) < 500:
@@ -152,7 +242,7 @@ class Spider(Spider):
             if img.startswith('//'):
                 img = 'http:' + img
             elif not img.startswith('http'):
-                img = urljoin(xurl, img)
+                img = urljoin(self.host, img)
 
             if not any(v['vod_id'] == href for v in videos):
                 videos.append({
@@ -179,7 +269,7 @@ class Spider(Spider):
                 if img.startswith('//'):
                     img = 'http:' + img
                 elif img and not img.startswith('http'):
-                    img = urljoin(xurl, img)
+                    img = urljoin(self.host, img)
                 if not any(v['vod_id'] == href for v in videos):
                     videos.append({
                         "vod_id": href,
@@ -194,6 +284,7 @@ class Spider(Spider):
 
     # ========== 分类列表（已删除指定分类） ==========
     def homeContent(self, filter):
+        self._begin(12)
         result = {'class': [], 'filters': {}}
 
         class_list = [
@@ -259,9 +350,19 @@ class Spider(Spider):
 
     # ========== 分类列表 ==========
     def categoryContent(self, cid, pg, filter, ext):
-        if self.use_api:
-            return self._api_category_content(cid, pg, filter, ext)
-        return self._html_category_content(cid, pg, filter, ext)
+        self._begin(12)
+        self._ensure_api()
+        r = self._api_category_content(cid, pg, filter, ext) if self.use_api else self._html_category_content(cid, pg, filter, ext)
+        self._clean_list(r.get('list'))
+        try:
+            pg_i = int(pg)
+        except Exception:
+            pg_i = 1
+        if not r.get('list') and pg_i <= 1:
+            return self._diag('分类无返回：域名/网络异常，稍后重试或检查 VPN', pg_i)
+        if not r.get('list'):
+            r['pagecount'] = pg_i
+        return r
 
     def _api_category_content(self, cid, pg, filter, ext):
         result = {}
@@ -273,7 +374,7 @@ class Spider(Spider):
             if m:
                 tid = m.group(1)
             url = api_url + f"?ac=list&t={tid}&pg={pg}"
-            res = requests.get(url, headers=headerx, timeout=10)
+            res = self._req(url)
             data = res.json()
             if data.get('code') == 1:
                 for item in data.get('list', []):
@@ -305,7 +406,7 @@ class Spider(Spider):
         url = self._build_page_url(cid, pg)
         print(f"[_html_category] 请求: {url}")
         try:
-            res = requests.get(url=url, headers=headerx, timeout=10)
+            res = self._req(url)
             res.encoding = "utf-8"
             html = res.text
             if len(html) >= 500:
@@ -322,13 +423,13 @@ class Spider(Spider):
 
     def _build_page_url(self, cid, pg):
         if not cid:
-            return xurl + '/bb/'
+            return self.host + '/bb/'
         if cid.startswith('http'):
             base = cid
         else:
             if not cid.startswith('/'):
                 cid = '/' + cid
-            base = xurl + cid
+            base = self.host + cid
         if pg == "" or int(pg) <= 1:
             return base
         pg = int(pg)
@@ -339,17 +440,19 @@ class Spider(Spider):
 
     # ========== 视频详情（全集提取） ==========
     def detailContent(self, ids):
+        self._begin(12)
+        self._ensure_api()
         did = ids[0]
-        if self.use_api and did.isdigit():
-            return self._api_detail_content(did)
-        return self._html_detail_content(did)
+        r = self._api_detail_content(did) if (self.use_api and str(did).isdigit()) else self._html_detail_content(did)
+        self._clean_list(r.get('list'))
+        return r if r.get('list') else self._diag('详情无返回：域名/网络异常，稍后重试')
 
     def _api_detail_content(self, did):
         videos = []
         result = {}
         try:
             url = api_url + f"?ac=detail&ids={did}"
-            res = requests.get(url, headers=headerx, timeout=10)
+            res = self._req(url)
             data = res.json()
             if data.get('code') == 1 and data.get('list'):
                 item = data['list'][0]
@@ -381,10 +484,10 @@ class Spider(Spider):
                 did = f'/bb/index.php/vod/detail/id/{did}.html'
             elif not did.startswith('/'):
                 did = '/' + did
-            detail_url = xurl + did if not did.startswith('http') else did
+            detail_url = self.host + did if not did.startswith('http') else did
             print(f"[_html_detail] 请求详情页: {detail_url}")
 
-            res = requests.get(url=detail_url, headers=headerx, timeout=10)
+            res = self._req(detail_url)
             res.encoding = "utf-8"
             html = res.text
             if len(html) < 500:
@@ -486,10 +589,10 @@ class Spider(Spider):
         强力提取播放页真实视频地址，优先解析 player_xxxx 变量，排除非播放器干扰
         """
         try:
-            play_url_full = xurl + play_page_path if not play_page_path.startswith('http') else play_page_path
+            play_url_full = self.host + play_page_path if not play_page_path.startswith('http') else play_page_path
             print(f"[_get_m3u8] 请求播放页: {play_url_full}")
 
-            res = requests.get(play_url_full, headers=headerx, timeout=10)
+            res = self._req(play_url_full)
             res.encoding = "utf-8"
             html = res.text
             if len(html) < 500:
@@ -661,16 +764,26 @@ class Spider(Spider):
         return self.searchContentPage(key, quick, '1')
 
     def searchContentPage(self, key, quick, page):
-        if self.use_api:
-            return self._api_search(key, quick, page)
-        return self._html_search(key, quick, page)
+        self._begin(12)
+        self._ensure_api()
+        r = self._api_search(key, quick, page) if self.use_api else self._html_search(key, quick, page)
+        self._clean_list(r.get('list'))
+        try:
+            pg_i = int(page)
+        except Exception:
+            pg_i = 1
+        if not r.get('list') and pg_i <= 1:
+            return self._diag('未找到「%s」或搜索无返回：换词或稍后重试' % key, pg_i)
+        if not r.get('list'):
+            r['pagecount'] = pg_i
+        return r
 
     def _api_search(self, key, quick, page):
         result = {}
         videos = []
         try:
             url = api_url + f"?ac=list&wd={quote(key)}&pg={page}"
-            res = requests.get(url, headers=headerx, timeout=10)
+            res = self._req(url)
             data = res.json()
             if data.get('code') == 1:
                 for item in data.get('list', []):
@@ -698,8 +811,8 @@ class Spider(Spider):
         result = {}
         videos = []
         try:
-            search_url = xurl + f'/bb/index.php/vod/search.html?wd={quote(key)}&page={page}'
-            res = requests.get(search_url, headers=headerx, timeout=10)
+            search_url = self.host + f'/bb/index.php/vod/search.html?wd={quote(key)}&page={page}'
+            res = self._req(search_url)
             res.encoding = "utf-8"
             html = res.text
             if len(html) > 500:
@@ -716,6 +829,18 @@ class Spider(Spider):
 
     # ================= 本地代理 + 广告清洗 =================
     def localProxy(self, params):
+        params = params or {}
+        if params.get('type') in ('cover', 'pic') or str(params.get('f') or '').endswith('cover.jpg'):
+            url = unquote(str(params.get('url') or params.get('pic') or ''))
+            if not url.startswith('http'):
+                return [404, "text/plain", "no url"]
+            try:
+                r = requests.get(url, headers=headerx, timeout=8)
+                if r.status_code == 200 and r.content:
+                    return [200, r.headers.get('Content-Type') or 'image/jpeg', r.content]
+            except Exception:
+                pass
+            return [502, "text/plain", "cover fetch failed"]
         if params.get('type') == "m3u8":
             return self._proxy_m3u8(params)
         elif params.get('type') == "media":
@@ -726,7 +851,7 @@ class Spider(Spider):
 
     def _proxy_m3u8(self, params):
         url = params.get('url', '')
-        referer = params.get('referer', xurl)
+        referer = params.get('referer', self.host)
         if not url:
             return [404, "text/plain", "no url"]
         text = self._get_m3u8_content(url, referer)
@@ -747,9 +872,9 @@ class Spider(Spider):
             headers = {
                 'User-Agent': headerx['User-Agent'],
                 "Referer": referer,
-                "Origin": xurl
+                "Origin": self.host
             }
-            resp = requests.get(url, headers=headers, timeout=10)
+            resp = requests.get(url, headers=headers, timeout=min(8, max(1, self._remain())))
             if resp.status_code == 200:
                 resp.encoding = 'utf-8'
                 return resp.text
@@ -994,13 +1119,14 @@ class Spider(Spider):
         """生成代理播放链接"""
         try:
             if hasattr(self, 'getProxyUrl'):
-                return self.getProxyUrl() + '&type=m3u8&url=' + quote(url, safe='') + '&referer=' + quote(referer or xurl, safe='')
+                return self.getProxyUrl() + '&type=m3u8&url=' + quote(url, safe='') + '&referer=' + quote(referer or self.host, safe='') + '&f=index.m3u8'
         except:
             pass
         return url
 
     # ================= 播放解析（使用代理以确保广告过滤） =================
     def playerContent(self, flag, id, vipFlags):
+        self._begin(12)
         # 判断是否为播放页路径
         is_play_page = False
         play_path = id
@@ -1020,16 +1146,16 @@ class Spider(Spider):
         m3u8_url = self._decrypt_obfuscated_url(m3u8_url)
 
         # 使用代理链接（代理内部会进行广告清洗）
-        proxy_url = self._proxy_m3u8_url(m3u8_url, xurl + '/')
+        proxy_url = self._proxy_m3u8_url(m3u8_url, self.host + '/')
         media_header = {
             "User-Agent": headerx['User-Agent'],
-            "Referer": xurl + '/',
-            "Origin": xurl
+            "Referer": self.host + '/',
+            "Origin": self.host
         }
         print(f"[playerContent] 最终代理地址: {proxy_url[:80]}")
         return {
             "parse": 0,
             "playUrl": "",
             "url": proxy_url,
-            "header": json.dumps(media_header, ensure_ascii=False)
+            "header": media_header
         }

@@ -3,6 +3,8 @@ import requests
 import re
 import json
 import traceback
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import sys
 from urllib.parse import quote
 
@@ -17,7 +19,9 @@ except ImportError:
 
 class Spider(Spider):
     def __init__(self):
-        self.siteUrl = "https://www.kuaikaw.cn"
+        self.hosts = ["https://www.kuaikaw.cn", "https://kuaikaw.cn"]
+        self.siteUrl = self.hosts[0]
+        self._dl = 0
         self.cateManual = {
             "甜宠": "462",
             "古装仙侠": "1102",
@@ -41,24 +45,83 @@ class Spider(Spider):
         return "河马短剧"
     
     def init(self, extend=""):
+        try:
+            h = ""
+            if isinstance(extend, str) and extend.strip().startswith("{"):
+                h = (json.loads(extend) or {}).get("host") or ""
+            elif isinstance(extend, str) and extend.startswith("http"):
+                h = extend
+            if h:
+                h = h.rstrip("/")
+                self.hosts = [h] + [x for x in self.hosts if x != h]
+                self.siteUrl = h
+                self.headers["Referer"] = h
+        except Exception:
+            pass
         return
+
+    def _begin(self, budget=12, soft=False):
+        # 入口强制重置(上一调用的剩余预算不能截断本次); 内部 soft 不重置
+        if soft and getattr(self, "_dl", 0) > time.time():
+            return
+        self._dl = time.time() + budget
+    def _remain(self):
+        dl = getattr(self, "_dl", 0)
+        return max(0.0, dl - time.time()) if dl else 12.0
+    def _diag(self, msg, pg=1):
+        return {'list': [{'vod_id': 'diagnostic', 'vod_name': '⚠ 河马剧场 暂无内容/加载失败',
+                'vod_pic': '', 'vod_remarks': msg}], 'page': pg, 'pagecount': 1, 'limit': 1, 'total': 1}
+    @staticmethod
+    def _pic(v):
+        v = str(v or "")
+        return "" if v.startswith("data:") else v
     
-    def fetch(self, url, headers=None, retry=2):
-        """统一的网络请求接口"""
+    def _fetch_one(self, url, headers):
+        try:
+            r = requests.get(url, headers=headers,
+                             timeout=min(8, max(1, self._remain())), allow_redirects=True)
+            if r.status_code != 200 or len(r.text) < 500:
+                return None
+            return r
+        except Exception:
+            return None
+
+    def fetch(self, url, headers=None, retry=0):
+        """主域名一次; 失败时其余候选并行竞速同一路径 (__NEXT_DATA__ 真实页胜出)。
+        原 retry=2×10s 串行最坏 30s, 现受 12s 共享总时限封顶。"""
         if headers is None:
             headers = self.headers
-        
-        for i in range(retry + 1):
-            try:
-                response = requests.get(url, headers=headers, timeout=10, allow_redirects=True)
-                response.raise_for_status()
-                return response
-            except Exception as e:
-                if i == retry:
-                    print(f"请求异常: {url}, 错误: {str(e)}")
-                    return None
-                continue
-    
+        r = self._fetch_one(url, headers)
+        if r is not None:
+            return r
+        path = url
+        for h in self.hosts:
+            if url.startswith(h):
+                path = url[len(h):] or "/"
+                break
+        else:
+            return None
+        alts = [h for h in self.hosts if not url.startswith(h)]
+        if not alts or self._remain() < 1:
+            return None
+        ex = ThreadPoolExecutor(max_workers=len(alts))
+        try:
+            futs = {ex.submit(self._fetch_one, h + path, headers): h for h in alts}
+            for fut in as_completed(futs, timeout=max(1, self._remain())):
+                try:
+                    r = fut.result()
+                except Exception:
+                    r = None
+                if r is not None and "__NEXT_DATA__" in r.text:
+                    self.siteUrl = futs[fut]
+                    self.headers["Referer"] = self.siteUrl
+                    return r
+        except Exception:
+            pass
+        finally:
+            ex.shutdown(wait=False)
+        return None
+
     def isVideoFormat(self, url):
         video_formats = ['.mp4', '.mkv', '.avi', '.wmv', '.m3u8', '.flv', '.rmvb']
         return any(format in url.lower() for format in video_formats)
@@ -67,6 +130,7 @@ class Spider(Spider):
         return False
     
     def homeContent(self, filter):
+        self._begin(12)
         result = {}
         classes = [{'type_name': k, 'type_id': v} for k, v in self.cateManual.items()]
         result['class'] = classes
@@ -78,17 +142,18 @@ class Spider(Spider):
         return result
     
     def homeVideoContent(self):
+        self._begin(12)
         videos = []
         try:
             response = self.fetch(self.siteUrl)
             if not response:
-                return {'list': []}
+                return self._diag('首页无返回：域名/网络异常，稍后重试或检查 VPN')
                 
             html_content = response.text
             next_data_pattern = r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>'
             next_data_match = re.search(next_data_pattern, html_content, re.DOTALL)
             if not next_data_match:
-                return {'list': []}
+                return self._diag('首页结构无数据：域名/网络异常，稍后重试')
                 
             next_data_json = json.loads(next_data_match.group(1))
             page_props = next_data_json.get("props", {}).get("pageProps", {})
@@ -100,7 +165,7 @@ class Spider(Spider):
                         videos.append({
                             "vod_id": f"/drama/{banner['bookId']}",
                             "vod_name": banner.get("bookName", ""),
-                            "vod_pic": banner.get("coverWap", ""),
+                            "vod_pic": self._pic(banner.get("coverWap", "")),
                             "vod_remarks": f"{banner.get('statusDesc', '')} {banner.get('totalChapterNum', '')}集".strip()
                         })
             
@@ -112,7 +177,7 @@ class Spider(Spider):
                             videos.append({
                                 "vod_id": f"/drama/{book['bookId']}",
                                 "vod_name": book.get("bookName", ""),
-                                "vod_pic": book.get("coverWap", ""),
+                                "vod_pic": self._pic(book.get("coverWap", "")),
                                 "vod_remarks": f"{book.get('statusDesc', '')} {book.get('totalChapterNum', '')}集".strip()
                             })
             
@@ -129,20 +194,21 @@ class Spider(Spider):
             print(f"获取首页推荐内容出错: {e}")
             unique_videos = []
         
-        return {'list': unique_videos}
+        return {'list': unique_videos} if unique_videos else self._diag('首页无内容：域名/网络异常，稍后重试')
     
     def categoryContent(self, tid, pg, filter, extend):
+        self._begin(12)
         result = {'list': [], 'page': pg, 'pagecount': 1, 'limit': 20, 'total': 0}
         url = f"{self.siteUrl}/browse/{tid}/{pg}"
         
         response = self.fetch(url)
         if not response:
-            return result
+            return self._diag('分类无返回：域名/网络异常，稍后重试或检查 VPN', int(pg)) if int(pg) <= 1 else result
             
         html_content = response.text
         next_data_match = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html_content, re.DOTALL)
         if not next_data_match:
-            return result
+            return self._diag('分类结构无数据：域名/网络异常，稍后重试', int(pg)) if int(pg) <= 1 else result
             
         try:
             next_data_json = json.loads(next_data_match.group(1))
@@ -158,7 +224,7 @@ class Spider(Spider):
                     videos.append({
                         "vod_id": f"/drama/{book['bookId']}",
                         "vod_name": book.get("bookName", ""),
-                        "vod_pic": book.get("coverWap", ""),
+                        "vod_pic": self._pic(book.get("coverWap", "")),
                         "vod_remarks": f"{book.get('statusDesc', '')} {book.get('totalChapterNum', '')}集".strip()
                     })
             
@@ -179,12 +245,13 @@ class Spider(Spider):
         return self.searchContentPage(key, quick, pg)
     
     def searchContentPage(self, key, quick, pg=1):
+        self._begin(12)
         result = {'list': [], 'page': pg, 'pagecount': 1, 'limit': 20, 'total': 0}
         search_url = f"{self.siteUrl}/search?searchValue={quote(key)}&page={pg}"
         
         response = self.fetch(search_url)
         if not response:
-            return result
+            return self._diag('搜索无返回：域名/网络异常，稍后重试', int(pg)) if int(pg) <= 1 else result
             
         html_content = response.text
         next_data_match = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html_content, re.DOTALL)
@@ -204,7 +271,7 @@ class Spider(Spider):
                     videos.append({
                         "vod_id": f"/drama/{book['bookId']}",
                         "vod_name": book.get("bookName", ""),
-                        "vod_pic": book.get("coverWap", ""),
+                        "vod_pic": self._pic(book.get("coverWap", "")),
                         "vod_remarks": f"{book.get('statusDesc', '')} {book.get('totalChapterNum', '')}集".strip()
                     })
             
@@ -220,6 +287,7 @@ class Spider(Spider):
         return result
 
     def detailContent(self, ids):
+        self._begin(12)
         result = {'list': []}
         if not ids:
             return result
@@ -231,7 +299,7 @@ class Spider(Spider):
         drama_url = f"{self.siteUrl}{vod_id}"
         response = self.fetch(drama_url)
         if not response:
-            return result
+            return self._diag('详情无返回：域名/网络异常，稍后重试')
             
         html = response.text
         next_data_match = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html, re.DOTALL)
@@ -254,7 +322,7 @@ class Spider(Spider):
             vod = {
                 "vod_id": vod_id,
                 "vod_name": book_info.get("title", ""),
-                "vod_pic": book_info.get("coverWap", ""),
+                "vod_pic": self._pic(book_info.get("coverWap", "")),
                 "type_name": ",".join(categories),
                 "vod_year": "",
                 "vod_area": book_info.get("countryName", ""),
@@ -314,10 +382,11 @@ class Spider(Spider):
         return None
 
     def playerContent(self, flag, id, vipFlags):
+        self._begin(12)
         result = {
             "parse": 0,
             "url": id,
-            "header": json.dumps(self.headers)
+            "header": dict(self.headers)
         }
         
         # 如果已经是视频链接直接返回
@@ -374,7 +443,18 @@ class Spider(Spider):
         return None
 
     def localProxy(self, param):
-        return [200, "video/MP2T", {}, param]
+        # 封面代理别名: ?url=<图>&f=cover.jpg
+        param = param or {}
+        url = str(param.get("url") or param.get("pic") or "")
+        if not url.startswith("http"):
+            return [404, "text/plain", b"not used"]
+        try:
+            r = requests.get(url, headers=self.headers, timeout=8)
+            if r.status_code == 200 and r.content:
+                return [200, r.headers.get("Content-Type") or "image/jpeg", r.content]
+        except Exception:
+            pass
+        return [502, "text/plain", b"cover fetch failed"]
 
     def destroy(self):
         pass
