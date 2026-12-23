@@ -58,8 +58,41 @@ import uuid
 
 try:
     import requests
-except ImportError:  # pragma: no cover
-    sys.exit("缺少依赖：pip install requests pycryptodome")
+except ImportError:  # 壳里没 requests 也不能导入崩溃(白屏)：urllib 兜底
+    import urllib.request as _ur, urllib.error as _ue
+    class _Resp:
+        def __init__(self, status, body, headers=None):
+            self.status_code = status; self.content = body or b""
+            self.text = self.content.decode("utf-8", "ignore")
+            self.headers = headers or {}
+        def json(self):
+            return json.loads(self.text)
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError("HTTP %s" % self.status_code)
+    class _RequestsShim:
+        class Session:
+            def __init__(self): self.headers = {}
+            def post(self, url, json=None, headers=None, timeout=None):
+                return _RequestsShim.post(url, json=json, headers=dict(self.headers, **(headers or {})), timeout=timeout)
+            def get(self, url, headers=None, timeout=None, **kw):
+                return _RequestsShim.get(url, headers=dict(self.headers, **(headers or {})), timeout=timeout)
+        @staticmethod
+        def _req(url, data, headers, timeout):
+            req = _ur.Request(url, data=data, headers=headers or {}, method="POST" if data is not None else "GET")
+            try:
+                with _ur.urlopen(req, timeout=timeout or 10) as r:
+                    return _Resp(r.status, r.read(), dict(r.headers))
+            except _ue.HTTPError as e:
+                return _Resp(e.code, e.read(), dict(e.headers or {}))
+        @staticmethod
+        def post(url, json=None, headers=None, timeout=None):
+            h = dict(headers or {}); h.setdefault("Content-Type", "application/json")
+            return _RequestsShim._req(url, __import__("json").dumps(json or {}).encode(), h, timeout)
+        @staticmethod
+        def get(url, headers=None, timeout=None, **kw):
+            return _RequestsShim._req(url, None, headers, timeout)
+    requests = _RequestsShim
 
 try:
     from Crypto.Cipher import AES
@@ -646,6 +679,9 @@ class Spider(_BaseSpider):
     """瓜子影视 - TVBox/AVBox py 源。"""
 
     def __init__(self, *args, **kwargs):
+        self.name = "瓜子影视"
+        self.last_error = ""
+        self.api = None
         try:
             super().__init__(*args, **kwargs)
         except Exception:
@@ -667,8 +703,27 @@ class Spider(_BaseSpider):
         return [{"vod_id": "diag", "vod_name": "瓜子影视 诊断", "vod_pic": "",
                  "vod_remarks": (what + " " + err)[:90]}]
 
+    def _ensure_api(self):
+        if not getattr(self, "api", None):
+            try:
+                self.api = GuaziApi.load(timeout=6.0, retries=2, login_if_needed=False)
+            except Exception as e:
+                self.api = GuaziApi(timeout=6.0, retries=2)
+                self.last_error = str(e)[:80]
+        return self.api
+
+    def _safe_home_list(self):
+        # 壳子常先调 homeVideoContent；此前调不存在的方法直接崩溃白屏
+        try:
+            self._ensure_api()
+            vods, _d = self._home_items(deadline=time.time() + 11)
+            return vods[:24] or self._diag_card("首页列表失败")
+        except Exception as e:
+            self.last_error = str(e)[:80]
+            return self._diag_card("首页列表失败")
+
     def getName(self):
-        return self.name
+        return getattr(self, "name", "瓜子影视")
 
     def isVideoFormat(self, url):
         return any(str(url or "").lower().split("?")[0].endswith(x)
@@ -697,6 +752,7 @@ class Spider(_BaseSpider):
         return vods, d
 
     def homeContent(self, filter=False):
+        self._ensure_api()
         deadline = time.time() + 11
         classes, seen = [], set()
         def add(tid, name):
@@ -759,6 +815,7 @@ class Spider(_BaseSpider):
             pg = 1
         page_size = 20
         vods, total = [], 0
+        self._ensure_api()
         deadline = time.time() + 11
         try:
             tid = str(tid)
@@ -825,6 +882,7 @@ class Spider(_BaseSpider):
             return {"list": [{"vod_id": "diag", "vod_name": "瓜子影视 诊断",
                               "vod_pic": "", "vod_content": self.last_error or "接口/登录失败，稍后重试",
                               "vod_play_from": "说明", "vod_play_url": "诊断$diag"}]}
+        self._ensure_api()
         deadline = time.time() + 11
         try:
             j = self.api.vod_info(vod_id, deadline=deadline)
@@ -856,11 +914,29 @@ class Spider(_BaseSpider):
                 vid = u.get("vurl_id")
                 if vid in (None, ""):
                     continue
-                ep_name = str(u.get("name") or ("第%d集" % (idx + 1))).replace("$", " ").replace("#", " ")
+                ep_name = str(u.get("name") or "").replace("$", " ").replace("#", " ").strip()
+                if not ep_name or ep_name.isdigit() or len(ep_name) > 24:
+                    ep_name = "第%d集" % (idx + 1)
                 eps.append("%s$vurl:%s" % (ep_name, vid))
             if eps:
-                vod["vod_play_from"] = "瓜子影视"
-                vod["vod_play_url"] = "#".join(eps)
+                # 全分辨率线路：探第一集有哪些清晰度，每档一条线，用户自己选
+                lines = []
+                try:
+                    first_vid = int(_re.sub(r"\D", "", eps[0].split("vurl:", 1)[1]))
+                    vd = self.api.vurl_detail(first_vid, deadline=deadline)
+                    ress = []
+                    for x in (vd or {}).get("data") or []:
+                        r = _re.sub(r"\D", "", str(x.get("resolution") or ""))
+                        if r and r not in ress:
+                            ress.append(r)
+                    for r in sorted(ress, key=lambda z: int(z), reverse=True):
+                        lines.append("瓜子%sP" % r)
+                except Exception:
+                    lines = []
+                if not lines:
+                    lines = ["瓜子影视"]
+                vod["vod_play_from"] = "$$$".join(lines)
+                vod["vod_play_url"] = "$$$".join(["#".join(eps)] * len(lines))
             else:
                 vod["vod_play_from"] = "瓜子影视"
                 vod["vod_play_url"] = "暂无播放地址$diag"
@@ -879,6 +955,7 @@ class Spider(_BaseSpider):
         except Exception:
             pg = 1
         vods, total = [], 0
+        self._ensure_api()
         try:
             j = self.api.search(str(key or ""), page=pg, page_size=20, deadline=time.time() + 11)
             d = (j or {}).get("data") or {}
@@ -905,6 +982,7 @@ class Spider(_BaseSpider):
 
     # ---------- 播放 ----------
     def playerContent(self, flag, id, vipFlags=None):
+        self._ensure_api()
         try:
             sid = str(id or "")
             if sid == "diag" or not sid:
@@ -915,10 +993,11 @@ class Spider(_BaseSpider):
             data = (j or {}).get("data") or []
             if not data:
                 return {"parse": 0, "url": "", "msg": "未取到播放地址"}
-            # 选清晰度最高的那一条（1080 > 720 > ...）
             def _res(x):
                 return int(_re.sub(r"\D", "", str(x.get("resolution") or "0")) or 0)
-            best = sorted(data, key=_res, reverse=True)[0]
+            want = _re.sub(r"\D", "", str(flag or ""))
+            cands = [x for x in data if str(_res(x)) == want] if want else []
+            best = (cands or sorted(data, key=_res, reverse=True))[0]
             url = best.get("url") or ""
             # 注意：千万不要带 Referer，带上会被 CDN 302 到失效占位页；只用 App UA 即可
             headers = {
