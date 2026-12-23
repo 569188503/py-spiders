@@ -448,7 +448,26 @@ class Spider(_Base):
         cats = re.findall(r'<a[^>]+href="/category/[^"]+"[^>]*>([^<]+)</a>', html)
         desc = re.search(r'<meta\s+name="description"\s+content="([^"]+)"', html)
         vids = self._videos(html)
-        play = "#".join("第%d集$%s" % (i + 1, u) for i, u in enumerate(vids)) or "暂无视频$diag"
+        if vids:
+            play = "#".join("第%d集$%s" % (i + 1, u) for i, u in enumerate(vids))
+        else:
+            # 合集帖(如每日top5)正文没直链视频,只有子帖链接;选集点子帖现取播放
+            mm = re.search(r'<div class="post-content" itemprop="articleBody">(.*?)'
+                           r'<div class="post-content ssp-article-bottom', html, re.S)
+            subs, seen = [], set()
+            for link, text in re.findall(
+                    r'<a[^>]+href="(?:https?://[^/]+)?(/archives/\d+/)"[^>]*>(.*?)</a>',
+                    mm.group(1) if mm else "", re.S):
+                t = self._strip(text)
+                if link == path or t.startswith("每日top"):
+                    break
+                if link in seen or not t or any(b in t for b in self.BAD):
+                    continue
+                seen.add(link)
+                subs.append(link)
+                if len(subs) >= 20:
+                    break
+            play = "#".join("第%d集$%s" % (i + 1, u) for i, u in enumerate(subs)) or "暂无视频$diag"
         return {"list": [{"vod_id": vod_id, "vod_name": title,
                           "vod_pic": self._pic(pm.group(1)) if pm else "",
                           "vod_year": date[:4], "vod_area": "", "vod_actor": "",
@@ -541,7 +560,27 @@ class Spider(_Base):
             return {"parse": 0, "url": url,
                     "header": {"User-Agent": self.UA, "Referer": self.host + "/"}}
         path = url if url.startswith("/") else re.sub(r"^https?://[^/]+", "", url)
-        vids = self._videos(self._fetch(path, marker=("data-config", "post-title")))
+        vids = []
+        for _ in range(3):  # 子帖也可能是合集,往下钻
+            html = self._fetch(path, marker=("data-config", "post-title"))
+            vids = self._videos(html)
+            if vids or not html:
+                break
+            mm = re.search(r'<div class="post-content" itemprop="articleBody">(.*?)'
+                           r'<div class="post-content ssp-article-bottom', html, re.S)
+            nxt = ""
+            for link, text in re.findall(
+                    r'<a[^>]+href="(?:https?://[^/]+)?(/archives/\d+/)"[^>]*>(.*?)</a>',
+                    mm.group(1) if mm else "", re.S):
+                t = self._strip(text)
+                if link == path or t.startswith("每日top"):
+                    break
+                if t and not any(b in t for b in self.BAD):
+                    nxt = link
+                    break
+            if not nxt:
+                break
+            path = nxt
         if vids:
             return {"parse": 0, "url": vids[0],
                     "header": {"User-Agent": self.UA, "Referer": self.host + "/"}}
