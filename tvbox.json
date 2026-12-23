@@ -278,6 +278,24 @@
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 1
+    },
+    {
+      "key": "pfphkw",
+      "name": "[AV] pfphkw",
+      "type": 3,
+      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/pfphkw.py?v=20261223d",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1
+    },
+    {
+      "key": "橙果短剧",
+      "name": "[短剧] 橙果短剧",
+      "type": 3,
+      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/纯净/短剧/橙果短剧.py?v=20261223d",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1
     }
   ],
   "lives": []
