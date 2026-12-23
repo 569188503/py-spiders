@@ -1,5 +1,11 @@
 # coding=utf-8
-import json, time, ssl, re, base64, random
+# 抖阴播放链（2026-12-23 实测）：列表卡片 data-url 是 /media/m3u8?url=..&exp=..&token=..，
+# HTML 里 & 写成 &amp;，不还原服务端报 400 missing m3u8 proxy params（播放不了根因）。
+# token 3 小时过期，过期 403 expired；详情页主播放器是 packer 混淆的
+# /{video|av}/detail-play、/melon/melon-detail-play 接口，详情时现取新 token，
+# 列表 data-url 只作兜底。详情页里的 data-url 是相关推荐，不能拿第一个当正片。
+# 播放列表/切片/密钥绝对地址，切片密钥无需头，m3u8 须带 UA（无 UA 403）。
+import json, time, ssl, re, base64, random, html as _html
 from base.spider import Spider
 import requests
 from Crypto.Cipher import AES
@@ -218,13 +224,13 @@ class Spider(Spider):
             vid = href_m.group(2)
             kind = "av" if "/av/detail/" in href else "video"
             du_m = re.search(r'data-url="([^"]+)"', item)
-            data_url = du_m.group(1) if du_m else ""
+            data_url = _html.unescape(du_m.group(1)) if du_m else ""
             if not data_url:
                 continue
             alt_m = re.search(r'alt="([^"]*)"', item)
-            title = alt_m.group(1) if alt_m else vid
+            title = _html.unescape(alt_m.group(1)) if alt_m else vid
             img_m = re.search(r'data-src="([^"]+)"', item)
-            img = self._img_proxy(img_m.group(1)) if img_m else ""
+            img = self._img_proxy(_html.unescape(img_m.group(1))) if img_m else ""
             duration = ""
             dur_m = re.search(r'<span class="text-sm ml-auto">([^<]+)</span>', item)
             if dur_m:
@@ -551,13 +557,6 @@ class Spider(Spider):
             um = re.search(r'icons\.svg#time"[^>]*>\s*</use>\s*</svg>\s*更新于\s*([^<]+)', html)
             if um:
                 update_time = um.group(1).strip()
-        play_url = ""
-        if kind in ("video", "av") and data_url:
-            play_url = f"正片${data_url}"
-        if not play_url:
-            du = re.search(r'data-url="([^"]+)"', html)
-            if du:
-                play_url = f"正片${du.group(1)}"
         if kind == "melon":
             body_m = re.search(r'<article[^>]*>(.*?)</article>', html, re.DOTALL)
             if body_m:
@@ -566,10 +565,14 @@ class Spider(Spider):
                 if body:
                     desc = desc or body
                     desc = desc[:500]
-            if not play_url:
-                melon_play = self._extract_melon_play_url(html, vid)
-                if melon_play:
-                    play_url = f"正片${melon_play}"
+        # 详情现取新 token（列表 data-url 3 小时过期）；取不到才用列表兜底。
+        # 注意：详情页 data-url 是相关推荐，绝不能拿第一个当正片。
+        fresh = self._extract_fresh_play_url(html)
+        play_url = ""
+        if fresh:
+            play_url = f"正片${fresh}"
+        elif data_url:
+            play_url = f"正片${_html.unescape(data_url)}"
         remarks = " ".join(filter(None, [duration, date]))
         content_parts = []
         if desc:
@@ -584,18 +587,21 @@ class Spider(Spider):
             "type_name": ", ".join(tags[:5]) if tags else "",
             "vod_remarks": remarks,
             "vod_content": vod_content,
-            "vod_play_from": "m3u8" if play_url else "",
+            "vod_play_from": "抖阴专线" if play_url else "",
             "vod_play_url": play_url,
         }]}
 
     def playerContent(self, flag, id, vipFlags):
-        url = id
+        # 旧收藏/旧详情里可能还带 &amp;，播放时再还原一次
+        url = _html.unescape(id or "")
         if url.startswith("/"):
+            if not self.host:
+                self._get_host()
             url = f"{self.host}{url}"
         return {
             "parse": 0,
             "url": url,
-            "header": {"User-Agent": self.ua, "Referer": f"{self.host}/"},
+            "header": {"User-Agent": self.ua, "Referer": f"{self.host}/", "Origin": self.host},
         }
 
     def searchContentPage(self, key, quick, pg):
@@ -677,30 +683,44 @@ class Spider(Spider):
                 i += 1
         return ''.join(result)
 
-    def _extract_melon_play_url(self, detail_html, vid):
+    def _extract_fresh_play_url(self, detail_html):
+        """详情页 packer 混淆脚本里是 detail-play 接口地址模板，
+        还原后现取，返回带新 token 的 /media/m3u8 地址。video/av/melon 通用。"""
         evals = re.findall(r"eval\(function\(p,a,c,k,e,d\)\{.*?\}\)\)", detail_html, re.DOTALL)
         for ev in evals:
             unpacked = self._unpack_eval(ev)
             if not unpacked:
                 continue
-            enc_m = re.search(r'encodeURIComponent\("([^"]+)"\)', unpacked)
-            c_m = re.search(r'&c=(https?://[^"]+?)&t=', unpacked)
-            if not enc_m or not c_m:
+            m = re.search(r'src=\\?"(.+?)\\?">', unpacked, re.DOTALL)
+            if not m or "detail-play" not in m.group(1):
                 continue
-            u_param = enc_m.group(1)
-            c_param = c_m.group(1)
-            t = int(time.time())
-            play_url = f"{self.host}/melon/melon-detail-play?u={quote(u_param)}&c={quote(c_param)}&t={t}"
-            play_html = self._req(play_url)
+            tpl = m.group(1)
+            url = ""
+            for part in re.split(r'"\s*\+\s*|\s*\+\s*"', tpl):
+                part = part.strip().strip('"')
+                em = re.fullmatch(r'encodeURIComponent\("([^"]*)"\)', part)
+                if em:
+                    url += quote(em.group(1), safe="")
+                elif "parseInt" in part or "getTime" in part:
+                    url += str(int(time.time()) // 1800)
+                else:
+                    url += part
+            if not url.startswith("/"):
+                continue
+            play_html = self._req(url)
             if not play_html:
                 continue
-            unpacked2 = self._unpack_eval(play_html)
-            if not unpacked2:
-                continue
+            unpacked2 = self._unpack_eval(play_html) or play_html
             src_m = re.search(r'src="(/media/m3u8[^"]+)"', unpacked2)
             if src_m:
-                return src_m.group(1)
+                return _html.unescape(src_m.group(1))
+            src_m = re.search(r'(/media/m3u8[^\s"\'\\]+)', unpacked2)
+            if src_m:
+                return _html.unescape(src_m.group(1))
         return ""
+
+    def _extract_melon_play_url(self, detail_html, vid):
+        return self._extract_fresh_play_url(detail_html)
 
     def _parse_ext(self, ext):
         if not ext:
@@ -725,7 +745,13 @@ class Spider(Spider):
     def _img_proxy(self, img_url):
         if not img_url:
             return ""
-        return f"{self.getProxyUrl()}&url={self._e64(img_url)}&type=img&f=cover.jpg"
+        try:
+            proxy = self.getProxyUrl() if hasattr(self, "getProxyUrl") else ""
+        except Exception:
+            proxy = ""
+        if not proxy:
+            return img_url
+        return f"{proxy}&url={self._e64(img_url)}&type=img&f=cover.jpg"
 
     def proxy(self, param):
         return self.localProxy(param)
