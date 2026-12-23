@@ -13,7 +13,7 @@
       "key": "guazi",
       "name": "[综合] 瓜子影视",
       "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/纯净/影视/瓜子影视_TVBox.py",
+      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/纯净/影视/瓜子影视_TVBox.py?v=20261223b",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 1
