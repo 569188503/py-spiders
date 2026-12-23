@@ -134,6 +134,51 @@
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 1
+    },
+    {
+      "key": "rstar",
+      "name": "[吃瓜] R星精选",
+      "type": 3,
+      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/R星精选.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1
+    },
+    {
+      "key": "sht",
+      "name": "[AV] 色花堂",
+      "type": 3,
+      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/色花堂-18sht.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1
+    },
+    {
+      "key": "18avby",
+      "name": "[AV] 18av搬运",
+      "type": 3,
+      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/18av搬运.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1
+    },
+    {
+      "key": "missav",
+      "name": "[AV] MissAV",
+      "type": 3,
+      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/MissAV.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1
+    },
+    {
+      "key": "tangxin",
+      "name": "[AV] 糖心Vlog",
+      "type": 3,
+      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/糖心Vlog.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1
     }
   ],
   "lives": []
