@@ -590,11 +590,24 @@ def _vod_item(src_id, sid, title, pic="", remark="", content=""):
 
 
 def _vod_detail(src, sid, title, pic="", remark="", content="",
-                year="", area="", actor="", chapters=()):
-    """chapters: [(epkey, eptitle)]"""
-    play_url = "#".join(
-        "%s$%s" % (_s(t) or ("第%d集" % (i + 1)), _pid(src.id, sid, k))
-        for i, (k, t) in enumerate(chapters))
+                year="", area="", actor="", chapters=(), lines=None):
+    """chapters: [(epkey, eptitle)]；lines: [(线路名, chapters)] 多线路时优先。"""
+    if lines:
+        play_from, play_groups = [], []
+        for line_name, chs in lines:
+            if not chs:
+                continue
+            play_from.append(_s(line_name) or src.name)
+            play_groups.append("#".join(
+                "%s$%s" % (_s(t) or ("第%d集" % (i + 1)), _pid(src.id, sid, k))
+                for i, (k, t) in enumerate(chs)))
+        play_url = "$$$".join(play_groups)
+        from_name = "$$$".join(play_from) or src.name
+    else:
+        play_url = "#".join(
+            "%s$%s" % (_s(t) or ("第%d集" % (i + 1)), _pid(src.id, sid, k))
+            for i, (k, t) in enumerate(chapters))
+        from_name = src.name
     return {
         "vod_id": _did(src.id, sid),
         "vod_name": _s(title),
@@ -604,7 +617,7 @@ def _vod_detail(src, sid, title, pic="", remark="", content="",
         "vod_year": _s(year),
         "vod_area": _s(area),
         "vod_actor": _s(actor),
-        "vod_play_from": src.name,
+        "vod_play_from": from_name,
         "vod_play_url": play_url,
     }
 
@@ -676,54 +689,86 @@ except Exception as _e1:
 class _Hongguo(_Src):
     id = "hongguo"
     name = "红果"
+    default_cat = "all"  # 分类页不先联网拉动态分类，直接 all 进列表
+    cats = [("all", "短剧")]
 
     def __init__(self):
         super().__init__()
         self._hg = None
         self._dyn_cats = None
         self._dyn_filters = None
+        self._cats_fail_ts = 0
+
+    def _bind_proxy(self, hg):
+        # 内嵌红果的 CENC 解密走壳 localProxy，getProxyUrl 必须在
+        # detail/player/localProxy 之前就绑好（旧版只在 play 时绑，
+        # 详情里已生成的代理 token 全是坏的，点开播不了）。
+        try:
+            main = globals().get("_MAIN_SPIDER")
+            if main is not None and hasattr(main, "getProxyUrl"):
+                hg.getProxyUrl = main.getProxyUrl
+        except Exception:
+            pass
 
     def _get_hg(self):
         if _hgmod is None:
-            raise _SrcErr(
-                "红果源未加载：请把 ___3_shu0.py 与 zhenguojian.py 放在同一目录。"
-                "%s" % _HG_IMPORT_ERR)
+            raise _SrcErr("红果内嵌源加载失败：%s" % _HG_IMPORT_ERR)
         if self._hg is None:
             self._hg = _hgmod.Spider()
+            # 旧版从不 init：设备标识/会话/缓存都没建，分类详情播放全受影响
+            try:
+                self._hg.init("")
+            except Exception:
+                pass
+        self._bind_proxy(self._hg)
         return self._hg
 
-    def categories(self):
-        if self._dyn_cats is not None:
-            return self._dyn_cats
+    def _load_home(self):
+        """一次 homeContent 同时填动态分类+筛选组，避免重复联网。"""
         hg = self._get_hg()
         j = hg.homeContent(False) or {}
+        if not isinstance(j, dict):
+            j = {}
         cats = []
         for c in j.get("class") or []:
+            if not isinstance(c, dict):
+                continue
             tid, nm = _s(c.get("type_id")), _s(c.get("type_name"))
             if tid and nm:
                 cats.append((tid, nm))
         if cats:
             self._dyn_cats = cats
-            return cats
-        return [("all", "短剧")]
-
-    def extra_filters(self):
-        """红果自带的二级筛选组（主题/背景/设定/时间），list 格式。"""
-        if self._dyn_filters is not None:
-            return self._dyn_filters
-        try:
-            hg = self._get_hg()
-            f = hg.homeContent(False).get("filters") or {}
+        f = j.get("filters") or {}
+        if isinstance(f, dict):
             for _tid0, groups in f.items():
                 if isinstance(groups, list) and groups:
                     self._dyn_filters = [g for g in groups
                                          if isinstance(g, dict)]
-                    return self._dyn_filters
+                    break
+        return cats
+
+    def categories(self):
+        if self._dyn_cats is not None:
+            return self._dyn_cats
+        # 失败后 60 秒内不重复联网拉（旧版每次进分类都重拉+超时叠乘）
+        if time.time() - self._cats_fail_ts < 60:
+            return [("all", "短剧")]
+        try:
+            cats = self._load_home()
         except Exception:
-            pass
+            cats = []
+        if cats:
+            return cats
+        self._cats_fail_ts = time.time()
+        return [("all", "短剧")]
+
+    def extra_filters(self):
+        """红果二级筛选组。首页零网络：只回已缓存的，进过分类页后自动有。"""
+        if self._dyn_filters is not None:
+            return self._dyn_filters
         return []
 
-    def _adapt_list(self, j):
+    def _adapt_list(self, j, req_pg=1):
         items = []
         for v in (j.get("list") or []) if isinstance(j, dict) else []:
             sid = _s(v.get("vod_id"))
@@ -732,17 +777,20 @@ class _Hongguo(_Src):
             items.append(_vod_item(self.id, sid, v.get("vod_name"),
                                    v.get("vod_pic"), v.get("vod_remarks"),
                                    v.get("vod_content")))
-        pg = j.get("page", 1) if isinstance(j, dict) else 1
+        pg = j.get("page", req_pg) if isinstance(j, dict) else req_pg
         try:
             pg = max(1, int(pg))
         except Exception:
-            pg = 1
-        pcount = j.get("pagecount", 1) if isinstance(j, dict) else 1
+            pg = max(1, int(req_pg or 1))
+        pcount = j.get("pagecount") if isinstance(j, dict) else None
         try:
-            pcount = max(1, int(pcount))
+            pcount = int(pcount)
         except Exception:
-            pcount = 1
-        return items, pg < pcount
+            pcount = 0
+        if pcount > 0:
+            return items, pg < pcount
+        # 无 pagecount 时满页推定还有下一页（旧版默认1，翻页直接停）
+        return items, len(items) >= 20
 
     def cat(self, catid, pg):
         return self.cat_ex(catid, pg, {})
@@ -760,7 +808,7 @@ class _Hongguo(_Src):
                 if v and v not in ("", "all", "0"):
                     hg_ext[_s(k)] = v
         j = hg.categoryContent(tid, pg, False, hg_ext)
-        return self._adapt_list(j)
+        return self._adapt_list(j, pg)
 
     def detail(self, sid):
         hg = self._get_hg()
@@ -768,45 +816,68 @@ class _Hongguo(_Src):
         lst = j.get("list") or [] if isinstance(j, dict) else []
         if not lst:
             raise _SrcErr("红果未返回详情")
-        v = lst[0]
-        # 多清晰度线路（$$$ 分隔），取第一条（超清），proxy 会自动降级
+        v = lst[0] if isinstance(lst[0], dict) else {}
+        # 保留全部清晰度线路（旧版只留超清一条，超清 CENC 代理挂了就全播不了；
+        # 且 play 时 flag 写死超清，与 token 线路对不上）
+        froms = _s(v.get("vod_play_from")).split("$$$")
         urls = _s(v.get("vod_play_url")).split("$$$")
-        eps = urls[0] if urls else ""
-        chapters = []
-        for part in eps.split("#"):
-            if "$" not in part:
-                continue
-            t, token = part.split("$", 1)
-            token = token.strip()
-            if token:
-                chapters.append((token, t.strip() or "正片"))
+        lines = []
+        for li, eps in enumerate(urls):
+            flag = froms[li].strip() if li < len(froms) and froms[li].strip() \
+                else ("红果超清" if li == 0 else "红果线路%d" % (li + 1))
+            chapters = []
+            for part in eps.split("#"):
+                if "$" not in part:
+                    continue
+                t, token = part.split("$", 1)
+                token = token.strip()
+                if token:
+                    # ep 编码 flag，play 时原样透传给内嵌 playerContent
+                    chapters.append((flag + "\x1f" + token,
+                                     t.strip() or "正片"))
+            if chapters:
+                lines.append((flag, chapters))
+        if not lines:
+            raise _SrcErr("红果详情无分集")
         return _vod_detail(self, sid, _s(v.get("vod_name")),
                            _s(v.get("vod_pic")), _s(v.get("vod_remarks")),
-                           _s(v.get("vod_content")), chapters=chapters)
+                           _s(v.get("vod_content")), lines=lines)
 
     def play(self, sid, ep):
         hg = self._get_hg()
-        try:
-            main = _MAIN_SPIDER
-            if main is not None and hasattr(main, "getProxyUrl"):
-                hg.getProxyUrl = main.getProxyUrl
-        except Exception:
-            pass
-        r = hg.playerContent("红果超清", _s(ep))
+        flag, sep, token = _s(ep).partition("\x1f")
+        if not sep:
+            flag, token = "红果超清", _s(ep)
+        r = hg.playerContent(flag, token)
         if not isinstance(r, dict):
             raise _SrcErr("红果未返回播放地址")
-        url = _s(r.get("url"))
+        url = r.get("url")
+        if isinstance(url, (list, tuple)):
+            url = url[0] if url else ""
+        url = _s(url)
         if not url:
-            raise _SrcErr("红果未返回播放地址")
+            raise _SrcErr(_s(r.get("msg")) or "红果未返回播放地址")
         header = r.get("header")
+        if isinstance(header, str) and header.strip().startswith("{"):
+            try:
+                header = json.loads(header)
+            except Exception:
+                header = {}
         if not isinstance(header, dict):
             header = {}
-        return url, header
+        try:
+            parse = int(r.get("parse") or 0)
+        except Exception:
+            parse = 0
+        return url, header, parse
 
     def search(self, key, pg):
         hg = self._get_hg()
-        j = hg.searchContent(key, False, str(pg))
-        return self._adapt_list(j)
+        try:
+            j = hg.searchContent(key, False, str(pg))
+        except TypeError:
+            j = hg.searchContent(key, False, pg)
+        return self._adapt_list(j, pg)
 
 
 # ============================================================
@@ -821,10 +892,13 @@ class _Fanguo(_Src):
     BASE = "https://xifan-api-cn.youlishipin.com"
 
     def _list(self, keyword, pg):
-        if pg > 1:
-            return [], False
+        # 接口 offset/page 全忽略、恒回同一批（实测），只有 pageSize 有效：
+        # pageSize=100 一次拿全 50 条 hasMore=false。本地切片翻页，
+        # 每页25条，pg3 起空停翻，不重复。
+        pg = max(1, int(pg or 1))
         url = (self.BASE + "/xifan/search/getSearchList?reqType=search&offset=0"
-               "&keyword=%s&quickEngineVersion=-1&scene=" % _q(keyword or "都市"))
+               "&pageSize=100&keyword=%s&quickEngineVersion=-1&scene="
+               % _q(keyword or "都市"))
         j = self.sess.get_json(url, headers={"Referer": self.BASE + "/"})
         items = []
         try:
@@ -845,7 +919,16 @@ class _Fanguo(_Src):
                     _pick(vo, "coverImageUrl", "cover_image_url", "cover"),
                     ("全%s集" % _pick_int(vo, "total", "totalEpisodeNum"))
                     if _pick_int(vo, "total", "totalEpisodeNum") else ""))
-        return items, False
+        # 去重（接口同批可能重复）后切片
+        seen, uniq = set(), []
+        for it in items:
+            if it["vod_id"] in seen:
+                continue
+            seen.add(it["vod_id"])
+            uniq.append(it)
+        per = 25
+        start = (pg - 1) * per
+        return uniq[start:start + per], start + per < len(uniq)
 
     def cat(self, catid, pg):
         return self._list(catid or "都市", pg)
@@ -854,8 +937,7 @@ class _Fanguo(_Src):
         return self._list("都市", pg)
 
     def search(self, key, pg):
-        items, _ = self._list(key, 1)
-        return items, False
+        return self._list(key, pg)
 
     def detail(self, sid):
         vid, _, source = sid.partition("#")
@@ -929,30 +1011,40 @@ class _Xingguo(_Src):
             _pick(n, "icon", "cover"), remark, intro)
 
     def cat(self, catid, pg):
+        # pageSize=10 只出8条（接口过滤后）；实测 pageSize=50 一页35条全量，
+        # page.totalCount=44。has_more 按 totalCount 算，不按条数猜。
+        pg = max(1, int(pg or 1))
         j = self._api("/novel-api/app/pageModel/getResourceById",
                       {"resourceId": catid or "1287",
-                       "pageNum": str(pg), "pageSize": "10"})
+                       "pageNum": str(pg), "pageSize": "50"})
         data = j.get("data") or {}
-        items = []
+        items, seen = [], set()
         for n in data.get("datalist") or []:
             v = self._node(n)
-            if v:
+            if v and v["vod_id"] not in seen:
+                seen.add(v["vod_id"])
                 items.append(v)
-        return items, len(items) >= 10
+        total = _pick_int(data.get("page") or {}, "totalCount")
+        more = (pg * 50 < total) if total else len(items) >= 35
+        return items, more
 
     def home(self, pg):
         return self.cat("1287", pg)
 
     def search(self, key, pg):
+        pg = max(1, int(pg or 1))
         j = self._api("/novel-api/basedata/book/searchBook",
-                      {"key": key, "pageNum": "1", "pageSize": "20"})
+                      {"key": key, "pageNum": str(pg), "pageSize": "50"})
         data = j.get("data") or {}
-        items = []
+        items, seen = [], set()
         for n in data.get("datalist") or []:
             v = self._node(n)
-            if v:
+            if v and v["vod_id"] not in seen:
+                seen.add(v["vod_id"])
                 items.append(v)
-        return items, False
+        total = _pick_int(data.get("page") or {}, "totalCount")
+        more = (pg * 50 < total) if total else len(items) >= 50
+        return items, more
 
     def _find_urls(self, node, out):
         if isinstance(node, dict):
@@ -1056,13 +1148,62 @@ class _Guanguo(_Src):
         return self._search_api(_s(catid), "", pg)
 
     def search(self, key, pg):
-        return self._search_api("", key, 1)
+        return self._search_api("", key, max(1, int(pg or 1)))
 
     def detail(self, sid):
-        raise _SrcErr("观果详情接口当前返回空数据，该源暂时无法查看分集")
+        # 真详情接口（照短剧聚合围观写法）。沙箱实测 2026-12-23：
+        # code=200 但 data=null、title=null（oneId/id 两种都试过），
+        # 疑似要登录态/国内IP；手机上若通则直接出分集，不通出诊断不黑屏。
+        q = self._pub_query()
+        q.update({"oneId": _s(sid), "page": "1", "pageSize": "1000",
+                  "userId": "0", "queryAll": "true"})
+        url = (self.BASE + "/drama/home/shortVideoDetail?"
+               + urllib.parse.urlencode(q))
+        j = self.sess.get_json(
+            url, headers={"User-Agent": "okhttp/5.1.0",
+                          "Referer": self.BASE + "/"})
+        eps = j.get("data") if isinstance(j, dict) else None
+        if not isinstance(eps, list) or not eps:
+            raise _SrcErr("观果详情接口返回空（code=%s），疑似要登录或国内IP，"
+                          "该源暂时打不开" % _s((j or {}).get("code")))
+        chapters = []
+        for i, e in enumerate(eps):
+            if not isinstance(e, dict):
+                continue
+            clarity = e.get("videoClarityList") or e.get("video264ClarityList")
+            if clarity:
+                token = base64.b64encode(
+                    json.dumps(clarity).encode("utf-8")).decode("ascii")
+            else:
+                token = _pick(e, "playUrl", "videoUrl", "url")
+            if not token:
+                continue
+            no = _pick_int(e, "playOrder", "episodeNumber", "sort") or (i + 1)
+            chapters.append((token, "第%d集" % no))
+        if not chapters:
+            raise _SrcErr("观果详情无可播分集")
+        first = eps[0] if isinstance(eps[0], dict) else {}
+        return _vod_detail(
+            self, sid, _s(j.get("title")) or _pick(first, "title", "name"),
+            _s(j.get("vertPoster")) or _pick(first, "vertPoster", "horzPoster"),
+            "全%d集" % len(chapters), _s(j.get("description")),
+            chapters=chapters)
 
     def play(self, sid, ep):
-        raise _SrcErr("观果详情接口当前返回空数据，该源暂时无法播放")
+        ep = _s(ep)
+        if ep.startswith("http"):
+            return ep, {"User-Agent": "okhttp/5.1.0"}
+        try:
+            ps = json.loads(base64.b64decode(ep).decode("utf-8"))
+        except Exception:
+            raise _SrcErr("观果分集地址无效")
+        urls = []
+        for item in ps or []:
+            if isinstance(item, dict) and item.get("url"):
+                urls.append(_s(item["url"]))
+        if not urls:
+            raise _SrcErr("观果无播放地址")
+        return urls[-1], {"User-Agent": "okhttp/5.1.0"}
 
 
 # ============================================================
@@ -1192,6 +1333,35 @@ class _HuangguoAI(_Src):
         return self._try_bases(path)
 
     def detail(self, sid):
+        # API 优先（照接口里黄果短剧已验通写法）：站已改版，HTML 里
+        # videoSrc/epPlaySrcs 恒空、/video/ 锚点全是自链，旧解析播不了。
+        vid = _s(sid).strip().strip("/").split("/")[-1]
+        if vid.isdigit():
+            try:
+                base, r = self._try_bases("/api/videos/%s" % vid)
+                data = (json.loads(r.text()) or {}).get("data") or {}
+                eps = data.get("episodes") or []
+                chapters = []
+                for ep in eps:
+                    if not isinstance(ep, dict):
+                        continue
+                    no = _pick_int(ep, "ep_num", "ep", "index") or len(chapters) + 1
+                    t = _s(ep.get("title"))
+                    if not t or len(t) > 20 or "$" in t or "#" in t:
+                        t = "第%d集" % no
+                    chapters.append(("%s:%d" % (vid, no), t))
+                if not chapters:
+                    chapters = [("%s:1" % vid, "正片")]
+                return _vod_detail(
+                    self, sid, _s(data.get("title")) or sid,
+                    _s(data.get("cover")),
+                    "全%d集" % len(chapters), _s(data.get("description")),
+                    chapters=chapters)
+            except Exception:
+                pass
+        return self._detail_html(sid)
+
+    def _detail_html(self, sid):
         base, r = self._detail_page(sid)
         html = r.text()
         title = ""
@@ -1294,13 +1464,42 @@ class _HuangguoAI(_Src):
         if self._ok_media(ep):
             return ep, {"Referer": self.MAIN + "/",
                         "User-Agent": IPHONE_UA}
-        # ep 是分集页面地址
-        base = self.MAIN
-        r = self.sess.fetch(ep, headers=self._headers(base), timeout=8)
+        # ep = "vid:集号"：POST playback 取 streams.main + CDN 鉴权头
+        m = re.match(r"^(\d+):(\d+)$", ep)
+        if m:
+            vid, no = m.group(1), m.group(2)
+            path = ("/api/videos/%s/playback" % vid if no == "1" else
+                    "/api/videos/%s/episodes/%s/playback" % (vid, no))
+            last = None
+            for base in self._bases(path)[:6]:
+                try:
+                    j = self.sess.post_json(
+                        base + path, {},
+                        headers=dict(self._headers(base),
+                                     **{"Content-Type": "application/json"}),
+                        timeout=6)
+                    data = (j or {}).get("data") or {}
+                    streams = data.get("streams") or {}
+                    media = _s(streams.get("main")).replace("\\u0026", "&")
+                    if not media:
+                        continue
+                    header = {"Referer": base + "/",
+                              "User-Agent": IPHONE_UA}
+                    cdn = data.get("cdn") or {}
+                    if cdn.get("authKey") and cdn.get("authValue"):
+                        header[_s(cdn["authKey"])] = _s(cdn["authValue"])
+                        header["x-cdn-app"] = _s(cdn.get("app") or "150")
+                    return media, header
+                except Exception as e:
+                    last = e
+            raise _SrcErr("黄果AI取流失败：%s" % last)
+        # 旧 ep 是分集页面地址：镜像兜底逐个试，不只打主域名
+        path = urllib.parse.urlparse(ep).path or ep
+        base, r = self._try_bases(path)
         media = self._extract_media(base, r.text(), r.url)
         if not media:
             raise _SrcErr("黄果AI未找到播放地址")
-        return media, {"Referer": ep, "User-Agent": IPHONE_UA}
+        return media, {"Referer": base + path, "User-Agent": IPHONE_UA}
 
     def search(self, key, pg):
         # 无服务端搜索：拉前两页按标题过滤
@@ -1412,10 +1611,23 @@ class _HuangguoVideo(_Src):
                 t = tm.group(1).strip() if tm else _strip_tags(b)[:40]
                 chapters.append((media, t or ("第%d集" % (len(chapters) + 1))))
             chapters.sort(key=lambda x: _ep_no(x[1]))
+            if not chapters:
+                # data-hls 没了就留分集页链接，play 时现抓现抠
+                seen2 = set()
+                for href in re.findall(
+                        r'''(?is)<a\b[^>]*href=["']([^"']*video/[^"']*)["']''',
+                        html):
+                    href = _abs(self.BASE, href.strip())
+                    if href in seen2 or href.rstrip("/") == url.rstrip("/"):
+                        continue
+                    seen2.add(href)
+                    chapters.append((href, "第%d集" % (len(chapters) + 1)))
         else:
             m = re.search(r'''data-hls=["']([^"']+)["']''', html)
             if m:
                 chapters = [(_abs(self.BASE, m.group(1)), "正片")]
+            else:
+                chapters = [(url, "正片")]
         if not chapters:
             raise _SrcErr("黄果视频未找到分集")
         return _vod_detail(self, sid, title or sid, pic,
@@ -1423,8 +1635,24 @@ class _HuangguoVideo(_Src):
                            chapters=chapters)
 
     def play(self, sid, ep):
-        if _s(ep).startswith("http"):
-            return _s(ep), {"Referer": self.BASE + "/"}
+        import html as _html
+        ep = _html.unescape(_s(ep)).replace("\\/", "/")
+        header = {"Referer": self.BASE + "/", "User-Agent": IPHONE_UA}
+        if ".m3u8" in ep or ".mp4" in ep:
+            return _abs(self.BASE, ep), header
+        if ep.startswith("http") or ep.startswith("/"):
+            # 分集页：现抓抠 data-hls / m3u8（旧版只认直链，页链接直接报错）
+            url = _abs(self.BASE, ep)
+            html = self.sess.get_text(url, headers=self._headers())
+            if _cf_blocked(html):
+                raise _SrcErr("黄果视频被 Cloudflare 拦截，换网络或稍后重试")
+            m = re.search(r'''data-hls=["']([^"']+)["']''', html)
+            if not m:
+                m = re.search(
+                    r"""["']([^"']+\.(?:m3u8|mp4)[^"']*)["']""", html)
+            if m:
+                return _abs(self.BASE, _html.unescape(m.group(1))), header
+            raise _SrcErr("黄果视频未找到播放地址")
         raise _SrcErr("黄果视频分集地址无效")
 
     def search(self, key, pg):
@@ -1557,7 +1785,7 @@ class _Heguo(_Src):
     def search(self, key, pg):
         url = self.BASE + "/seo/video/6007"
         j = self.sess.post_json(
-            url, {"sourceType": 1, "keyword": key, "index": 1},
+            url, {"sourceType": 1, "keyword": key, "index": max(1, int(pg or 1))},
             headers={"Referer": self.BASE + "/",
                      "pname": "www.kuaikaw.cn"})
         data = j.get("data") or {}
@@ -1861,7 +2089,7 @@ class _Wangguo(_MacCMS):
                 "%s/detail/%s.html" % (self.BASE, sid)]
 
     def search_url(self, key, pg):
-        return "%s/search/%s----------1---.html" % (self.BASE, _q(key))
+        return "%s/search/%s----------%d---.html" % (self.BASE, _q(key), max(1, int(pg or 1)))
 
 
 @_register
@@ -1910,8 +2138,8 @@ class _Wuguo(_MacCMS):
                 "%s/detail/%s.html" % (self.BASE, sid)]
 
     def search_url(self, key, pg):
-        return ("%s/index.php/vod/search/page/1/wd/%s.html"
-                % (self.BASE, _q(key)))
+        return ("%s/index.php/vod/search/page/%d/wd/%s.html"
+                % (self.BASE, max(1, int(pg or 1)), _q(key)))
 
 
 # ============================================================
@@ -2162,7 +2390,7 @@ class _Huangju(_Src):
         return self._dramas({"sort": "new"}, pg)
 
     def search(self, key, pg):
-        return self._dramas({"q": key}, 1)
+        return self._dramas({"q": key}, max(1, int(pg or 1)))
 
     def detail(self, sid):
         j = self._get("/dramas/" + _q(sid))
@@ -3474,20 +3702,26 @@ class Spider(BaseSpider):
         if isinstance(ext, dict):
             cat = _s(ext.get("cat", ""))
         if cat:
-            # 兼容 FongMi 传显示名而不是 id 的情况
-            try:
-                cats = _deadline(lambda: self._source_cats(src), 6)
-                if cat not in set(c[0] for c in cats):
-                    by_name = dict((c[1], c[0]) for c in cats)
-                    cat = by_name.get(cat, "")
-            except Exception:
+            # 兼容 FongMi 传显示名而不是 id 的情况（default_cat 不验，免联网）
+            if cat == _s(getattr(src, "default_cat", "")):
                 pass
+            else:
+                try:
+                    cats = _deadline(lambda: self._source_cats(src), 6)
+                    if cat not in set(c[0] for c in cats):
+                        by_name = dict((c[1], c[0]) for c in cats)
+                        cat = by_name.get(cat, "")
+                except Exception:
+                    pass
         if not cat:
-            try:
-                cats = _deadline(lambda: self._source_cats(src), 6)
-                cat = cats[0][0] if cats else ""
-            except Exception:
-                cat = ""
+            # 有 default_cat 的源（如红果 all）直接进列表，不先联网拉动态分类
+            cat = _s(getattr(src, "default_cat", ""))
+            if not cat:
+                try:
+                    cats = _deadline(lambda: self._source_cats(src), 6)
+                    cat = cats[0][0] if cats else ""
+                except Exception:
+                    cat = ""
         # 部分源（如红果）需要完整 extend 透传二级筛选
         ext_dict = ext if isinstance(ext, dict) else {}
         err = ""
@@ -3574,10 +3808,14 @@ class Spider(BaseSpider):
         if not src:
             return {"parse": 0, "playUrl": "", "url": "", "header": {}}
         try:
-            url, header = _deadline(lambda: src.play(sid, ep), 13)
-        except _SrcErr:
-            return {"parse": 0, "playUrl": "", "url": "", "header": {}}
-        except Exception:
-            return {"parse": 0, "playUrl": "", "url": "", "header": {}}
-        return {"parse": 0, "playUrl": "", "url": _s(url),
+            res = _deadline(lambda: src.play(sid, ep), 13)
+            url, header = res[0], res[1]
+            parse = int(res[2]) if len(res) > 2 else 0
+        except _SrcErr as e:
+            return {"parse": 0, "playUrl": "", "url": "", "header": {},
+                    "msg": _s(e)}
+        except Exception as e:
+            return {"parse": 0, "playUrl": "", "url": "", "header": {},
+                    "msg": type(e).__name__}
+        return {"parse": parse, "playUrl": "", "url": _s(url),
                 "header": dict(header or {})}
