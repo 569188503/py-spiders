@@ -1117,7 +1117,7 @@ class _Xingguo(_Src):
 
 
 # ============================================================
-# 观果（围观）— 纯 JSON API；详情接口已挂（源码级确认）
+# 观果（围观）— 列表走 App search，详情/播放走 H5 接口（2026-12-23 修）
 # ============================================================
 @_register
 class _Guanguo(_Src):
@@ -1170,10 +1170,48 @@ class _Guanguo(_Src):
     def search(self, key, pg):
         return self._search_api("", key, max(1, int(pg or 1)))
 
+    _dev = None
+
+    def _device(self):
+        if not _Guanguo._dev:
+            _Guanguo._dev = "device_%d_%s" % (
+                int(time.time() * 1000),
+                "".join(random.choices(
+                    "abcdefghijklmnopqrstuvwxyz0123456789", k=9)))
+        return _Guanguo._dev
+
+    def _h5_detail(self, sid, ep=1):
+        # App 详情 /drama/home/shortVideoDetail 已死（2026-12-23 沙箱+手机
+        # 实测 code=200 data=null，新版 version_code 直接 403）。
+        # 改走 H5 分享页接口（h5.drama.9ddm.com 前端 api.js 实证）：
+        # GET /drama/play/h5/detail?deviceId=&oneId=&playOrder=&os_type=2
+        # os_type=2 是关键，缺了网关 403。返回 episodeCount 全集数 +
+        # h5PlayUrl（AES-256-CBC，iv=密文前16字节，key=h5PlayKey base64）
+        # 解出 {super,high,normal} 三档签名 mp4。游客 deviceId 即可，无登录。
+        q = {"deviceId": self._device(), "oneId": _s(sid),
+             "playOrder": str(max(1, int(ep or 1))), "os_type": "2"}
+        url = (self.BASE + "/drama/play/h5/detail?"
+               + urllib.parse.urlencode(q))
+        j = self.sess.get_json(
+            url, headers={"User-Agent": MOB_UA,
+                          "Referer": "https://h5.drama.9ddm.com/",
+                          "Origin": "https://h5.drama.9ddm.com"})
+        d = j.get("data") if isinstance(j, dict) else None
+        if not isinstance(d, dict) or not d.get("title"):
+            raise _SrcErr("观果详情接口返回空（code=%s），该源暂时打不开"
+                          % _s((j or {}).get("code")))
+        return d
+
     def detail(self, sid):
-        # 真详情接口（照短剧聚合围观写法）。沙箱实测 2026-12-23：
-        # code=200 但 data=null、title=null（oneId/id 两种都试过），
-        # 疑似要登录态/国内IP；手机上若通则直接出分集，不通出诊断不黑屏。
+        d = self._h5_detail(sid, 1)
+        total = _pick_int(d, "episodeCount") or 1
+        chapters = [(str(i), "第%d集" % i) for i in range(1, total + 1)]
+        return _vod_detail(
+            self, sid, _pick(d, "title"), _pick(d, "vertPoster"),
+            "全%d集" % total, _pick(d, "description"),
+            chapters=chapters)
+
+    def _detail_old(self, sid):
         q = self._pub_query()
         q.update({"oneId": _s(sid), "page": "1", "pageSize": "1000",
                   "userId": "0", "queryAll": "true"})
@@ -1223,8 +1261,25 @@ class _Guanguo(_Src):
 
     def play(self, sid, ep):
         ep = _s(ep)
-        hdr = {"User-Agent": "okhttp/5.1.0",
-               "Referer": self.BASE + "/", "Origin": self.BASE}
+        hdr = {"User-Agent": MOB_UA,
+               "Referer": "https://h5.drama.9ddm.com/",
+               "Origin": "https://h5.drama.9ddm.com"}
+        if ep.isdigit():
+            d = self._h5_detail(sid, int(ep))
+            enc, key = _s(d.get("h5PlayUrl")), _s(d.get("h5PlayKey"))
+            if not enc or not key:
+                raise _SrcErr("观果该集无播放地址（可能付费）")
+            raw = base64.b64decode(enc)
+            pt = _aes_cbc_decrypt(raw[16:], base64.b64decode(key), raw[:16])
+            o = json.loads(pt.decode("utf-8"))
+            flat = []
+            for nm, k in (("超清", "super"), ("高清", "high"),
+                          ("标清", "normal")):
+                if o.get(k):
+                    flat.extend([nm, _s(o[k])])
+            if not flat:
+                raise _SrcErr("观果无播放地址")
+            return (flat[1] if len(flat) == 2 else flat), hdr
         if ep.startswith("http"):
             return ep, hdr
         try:
