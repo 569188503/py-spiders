@@ -579,11 +579,30 @@ def _split_pid(pid):
     return head, _uq(sid), _uq(ep)
 
 
+def _pic_proxy(pic):
+    # 黄果图床 pic.hfdqcn.cn 封面是 AES-128-CBC 加密字节（非真图，
+    # weserv 也 404），直给壳子不出图；走 localProxy 解密懒加载。
+    p = _s(pic)
+    if not p or p.startswith("data:"):
+        return ""
+    if "pic.hfdqcn.cn" in p or "pic.qnlycc.cn" in p:
+        p = p.replace("pic.qnlycc.cn", "pic.hfdqcn.cn")
+        main = globals().get("_MAIN_SPIDER")
+        try:
+            base = main.getProxyUrl() if main is not None else ""
+        except Exception:
+            base = ""
+        if base:
+            return (base + "&action=pic&url="
+                    + urllib.parse.quote_plus(p) + "&f=cover.jpg")
+    return p
+
+
 def _vod_item(src_id, sid, title, pic="", remark="", content=""):
     return {
         "vod_id": _did(src_id, sid),
         "vod_name": _s(title),
-        "vod_pic": "" if _s(pic).startswith("data:") else _s(pic),
+        "vod_pic": _pic_proxy(pic),
         "vod_remarks": _s(remark),
         "vod_content": _s(content),
     }
@@ -593,12 +612,15 @@ def _vod_detail(src, sid, title, pic="", remark="", content="",
                 year="", area="", actor="", chapters=(), lines=None):
     """chapters: [(epkey, eptitle)]；lines: [(线路名, chapters)] 多线路时优先。"""
     def _norm(chs):
-        # 集名归一：空/与剧名相同/重复/纯数字/含分隔符 -> 第N集（黄果AI集名全是剧名）
+        # 集名归一：空/与剧名相同/以剧名开头（黄果AI「剧名1」「剧名 ep2」，
+        # 按钮截断后全长一个样）/重复/纯数字/含分隔符/长简介 -> 第N集
         titles = [_s(t) for _k, t in chs]
+        show = _s(title)
         out = []
         for i, (k, t) in enumerate(chs):
             t = _s(t)
-            if (not t or t == _s(title) or titles.count(t) > 1
+            if (not t or t == show or (show and t.startswith(show))
+                    or titles.count(t) > 1
                     or t.isdigit() or "$" in t or "#" in t or len(t) > 30):
                 t = "第%d集" % (i + 1)
             out.append((k, t))
@@ -624,7 +646,7 @@ def _vod_detail(src, sid, title, pic="", remark="", content="",
     return {
         "vod_id": _did(src.id, sid),
         "vod_name": _s(title),
-        "vod_pic": "" if _s(pic).startswith("data:") else _s(pic),
+        "vod_pic": _pic_proxy(pic),
         "vod_remarks": _s(remark),
         "vod_content": _s(content),
         "vod_year": _s(year),
@@ -1440,10 +1462,9 @@ class _HuangguoAI(_Src):
                     if not isinstance(ep, dict):
                         continue
                     no = _pick_int(ep, "ep_num", "ep", "index") or len(chapters) + 1
-                    t = _s(ep.get("title"))
-                    if not t or len(t) > 20 or "$" in t or "#" in t:
-                        t = "第%d集" % no
-                    chapters.append(("%s:%d" % (vid, no), t))
+                    # ep title 不是集名：或是长简介、或是「剧名+集号」，
+                    # 一律第N集（实测 2833 集名=剧名1..18）
+                    chapters.append(("%s:%d" % (vid, no), "第%d集" % no))
                 if not chapters:
                     chapters = [("%s:1" % vid, "正片")]
                 return _vod_detail(
@@ -3691,8 +3712,11 @@ class Spider(BaseSpider):
     def destroy(self):
         return {}
 
-    # ---------- 本地代理（红果 CENC 解密通道） ----------
+    # ---------- 本地代理（封面解密 + 红果 CENC 解密通道） ----------
     def localProxy(self, param):
+        param = param or {}
+        if _s(param.get("action")) == "pic" or "pic.hfdqcn.cn" in _s(param.get("url")):
+            return self._pic_proxy(param)
         try:
             src = _find_src("hongguo")
             if src is not None and _hgmod is not None:
@@ -3706,6 +3730,38 @@ class Spider(BaseSpider):
 
     def proxy(self, param):
         return self.localProxy(param)
+
+    def _pic_proxy(self, param):
+        # 黄果封面 AES-128-CBC 加密（key/IV 同玩物/91JAV/黄果短剧），
+        # 纯 Python AES 解（壳里没 Crypto 也能跑），懒加载不内嵌。
+        url = urllib.parse.unquote(_s(param.get("url")))
+        url = url.replace("pic.qnlycc.cn", "pic.hfdqcn.cn")
+        if not url.startswith("http"):
+            return [404, "text/plain; charset=utf-8", b"bad pic url"]
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": IPHONE_UA,
+                "Referer": "https://huangguoai.com/"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                content = r.read()
+        except Exception as e:
+            return [502, "text/plain; charset=utf-8",
+                    ("pic fetch error: %s" % e).encode("utf-8")]
+        if content[:2] == b"\xff\xd8" or content[:4] == b"\x89PNG":
+            return [200, "image/jpeg", content]
+        try:
+            data = content[:len(content) // 16 * 16]
+            out = _aes_cbc_decrypt_nopad(
+                data, b"f5d965df75336270", b"97b60394abc2fbe1")
+            if out:
+                pad = out[-1]
+                if 1 <= pad <= 16 and out[-pad:] == bytes([pad]) * pad:
+                    out = out[:-pad]
+            if out[:2] == b"\xff\xd8" or out[:4] == b"\x89PNG":
+                return [200, "image/jpeg", out]
+        except Exception:
+            pass
+        return [502, "text/plain; charset=utf-8", b"pic decrypt failed"]
 
     def isVideoFormat(self, url):
         u = _s(url).lower()
