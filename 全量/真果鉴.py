@@ -462,7 +462,7 @@ class _Session(object):
         return "; ".join(items)
 
     def fetch(self, url, method="GET", headers=None, data=None,
-              timeout=12, max_body=8 << 20):
+              timeout=6, max_body=8 << 20):
         headers = dict(headers or {})
         ck = self._cookie_header()
         if ck and "cookie" not in {k.lower(): 1 for k in headers}:
@@ -484,7 +484,12 @@ class _Session(object):
                 except Exception:
                     pass
                 resp.headers = raw_h
-                body = r.read(max_body + 1)
+                try:
+                    body = r.read(max_body + 1)
+                except Exception as _ie:
+                    body = getattr(_ie, "partial", b"") or b""
+                    if not body:
+                        raise
                 if len(body) > max_body:
                     raise ValueError("body too large")
                 resp.body = body
@@ -516,21 +521,21 @@ class _Session(object):
             pass
         return resp
 
-    def get_text(self, url, headers=None, timeout=12):
+    def get_text(self, url, headers=None, timeout=6):
         return self.fetch(url, headers=headers, timeout=timeout).text()
 
-    def get_json(self, url, headers=None, timeout=12):
+    def get_json(self, url, headers=None, timeout=6):
         return json.loads(self.fetch(url, headers=headers,
                                      timeout=timeout).text())
 
-    def post_json(self, url, obj, headers=None, timeout=12):
+    def post_json(self, url, obj, headers=None, timeout=6):
         h = dict(headers or {})
         h["Content-Type"] = "application/json; charset=utf-8"
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         return json.loads(self.fetch(url, method="POST", headers=h, data=data,
                                      timeout=timeout).text())
 
-    def post_form(self, url, fields, headers=None, timeout=12):
+    def post_form(self, url, fields, headers=None, timeout=6):
         h = dict(headers or {})
         h["Content-Type"] = "application/x-www-form-urlencoded"
         data = urllib.parse.urlencode(fields).encode("utf-8")
@@ -578,7 +583,7 @@ def _vod_item(src_id, sid, title, pic="", remark="", content=""):
     return {
         "vod_id": _did(src_id, sid),
         "vod_name": _s(title),
-        "vod_pic": _s(pic),
+        "vod_pic": "" if _s(pic).startswith("data:") else _s(pic),
         "vod_remarks": _s(remark),
         "vod_content": _s(content),
     }
@@ -593,7 +598,7 @@ def _vod_detail(src, sid, title, pic="", remark="", content="",
     return {
         "vod_id": _did(src.id, sid),
         "vod_name": _s(title),
-        "vod_pic": _s(pic),
+        "vod_pic": "" if _s(pic).startswith("data:") else _s(pic),
         "vod_remarks": _s(remark),
         "vod_content": _s(content),
         "vod_year": _s(year),
@@ -1101,7 +1106,7 @@ class _HuangguoAI(_Src):
         return {"User-Agent": IPHONE_UA, "Referer": base + "/",
                 "Accept-Language": "zh-CN,zh;q=0.9"}
 
-    def _try_bases(self, path, timeout=12):
+    def _try_bases(self, path, timeout=6):
         last = None
         for base in self._bases(path):
             try:
@@ -1786,7 +1791,7 @@ class _MacCMS(_Src):
                             or "xzyxplay" in href):
                         try:
                             ph = self.sess.get_text(
-                                href, headers=self._headers(url), timeout=12)
+                                href, headers=self._headers(url), timeout=6)
                             peps = self._episodes(ph, href)
                             if len(peps) > len(eps):
                                 eps = peps
@@ -2284,7 +2289,7 @@ class _Maoguo(_Src):
 
     def _get(self, base, path, sign_str):
         url = base + path + ("&" if "?" in path else "?") + "sign=" + sign_str
-        return self.sess.get_json(url, headers=self._headers(), timeout=12)
+        return self.sess.get_json(url, headers=self._headers(), timeout=6)
 
     def categories(self):
         if self._dyn_cats is not None:
@@ -2602,7 +2607,7 @@ class _Huangdou(_Src):
         try:
             r = self.sess.fetch(url,
                                 headers={"Referer": self._host + "/home"},
-                                timeout=12)
+                                timeout=6)
             if r.body.startswith(b"#EXTM3U"):
                 return url, {"Referer": self._host + "/home"}
         except Exception:
@@ -3332,6 +3337,24 @@ from concurrent.futures import ThreadPoolExecutor
 _MAIN_SPIDER = None
 
 
+def _deadline(fn, secs=13):
+    """硬总时限：超时抛 _SrcErr， hung 线程不阻塞返回。"""
+    box = {}
+    def run():
+        try:
+            box["v"] = fn()
+        except Exception as e:
+            box["e"] = e
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(secs)
+    if t.is_alive():
+        raise _SrcErr("请求超时(%ds)，域名可能被拦或站慢" % secs)
+    if "e" in box:
+        raise box["e"]
+    return box.get("v")
+
+
 class Spider(BaseSpider):
 
     def getName(self):
@@ -3386,15 +3409,9 @@ class Spider(BaseSpider):
         #   大分类=站源名（顶部 tab）；子分类=各源自己的分类，走 filters 二级筛选栏。
         #   filters 必须是 list 格式：{tid: [{"key","name","value":[{"n","v"}]}]}，
         #   dict 格式 FongMi 不认。
-        cats_map = {}
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            futs = {ex.submit(self._source_cats, src): src
-                    for src in _SOURCES}
-            for fut in futs:
-                try:
-                    cats_map[futs[fut].id] = fut.result(timeout=8)
-                except Exception:
-                    cats_map[futs[fut].id] = futs[fut].cats or [("", "推荐")]
+        # 首页零网络拉分类：用静态分类，避免17源并行探活拖死首页；
+        # 动态分类在进分类页时按需拉（带时限）。
+        cats_map = {src.id: (src.cats or [("", "推荐")]) for src in _SOURCES}
         classes, filters = [], {}
         for src in _SOURCES:
             tid = _tid(src.id, "")
@@ -3421,15 +3438,16 @@ class Spider(BaseSpider):
                 filters[tid] = groups
         vods = []
         try:
-            items, _ = _SOURCES[0].home(1)
+            items, _ = _deadline(lambda: _SOURCES[0].home(1), 10)
             vods = items[:24]
         except Exception:
-            pass
+            vods = [{"vod_id": "diag::d::home", "vod_name": "⚠️ 首页推荐加载失败，点左侧任一站源进分类",
+                     "vod_pic": "", "vod_remarks": "诊断", "vod_content": ""}]
         return {"class": classes, "list": vods, "filters": filters}
 
     def homeVideoContent(self):
         try:
-            items, _ = _SOURCES[0].home(1)
+            items, _ = _deadline(lambda: _SOURCES[0].home(1), 10)
             return {"list": items[:24]}
         except Exception:
             return {"list": []}
@@ -3458,7 +3476,7 @@ class Spider(BaseSpider):
         if cat:
             # 兼容 FongMi 传显示名而不是 id 的情况
             try:
-                cats = self._source_cats(src)
+                cats = _deadline(lambda: self._source_cats(src), 6)
                 if cat not in set(c[0] for c in cats):
                     by_name = dict((c[1], c[0]) for c in cats)
                     cat = by_name.get(cat, "")
@@ -3466,21 +3484,23 @@ class Spider(BaseSpider):
                 pass
         if not cat:
             try:
-                cats = self._source_cats(src)
+                cats = _deadline(lambda: self._source_cats(src), 6)
                 cat = cats[0][0] if cats else ""
             except Exception:
                 cat = ""
         # 部分源（如红果）需要完整 extend 透传二级筛选
         ext_dict = ext if isinstance(ext, dict) else {}
+        err = ""
         try:
             if hasattr(src, "cat_ex"):
-                items, more = src.cat_ex(cat, pg, ext_dict)
+                items, more = _deadline(lambda: src.cat_ex(cat, pg, ext_dict), 13)
             else:
-                items, more = src.cat(cat, pg)
-        except _SrcErr:
-            items, more = [], False
-        except Exception:
-            items, more = [], False
+                items, more = _deadline(lambda: src.cat(cat, pg), 13)
+        except Exception as e:
+            items, more, err = [], False, _s(e) or type(e).__name__
+        if not items and pg == 1:
+            items = [{"vod_id": "diag::d::cat", "vod_name": "⚠️ %s 加载失败：%s" % (src.name, err or "无数据，域名可能被移动拦，换个站源或挂VPN"),
+                      "vod_pic": "", "vod_remarks": "诊断", "vod_content": ""}]
         return {"list": items or [], "page": pg,
                 "pagecount": 9999 if more else pg,
                 "limit": 20, "total": 999999 if more else len(items or [])}
@@ -3493,7 +3513,7 @@ class Spider(BaseSpider):
         if not src:
             return {"list": []}
         try:
-            vod = src.detail(sid)
+            vod = _deadline(lambda: src.detail(sid), 13)
         except _SrcErr as e:
             vod = _vod_detail(src, sid, "加载失败", "",
                               "", "原因：%s" % e, chapters=())
@@ -3506,9 +3526,9 @@ class Spider(BaseSpider):
         return {"list": [vod]}
 
     # ---------- 搜索（多源并行） ----------
-    def _search_one(self, src, key):
+    def _search_one(self, src, key, pg=1):
         try:
-            items, _ = src.search(key, 1)
+            items, _ = src.search(key, pg)
             return items or []
         except Exception:
             return []
@@ -3521,15 +3541,14 @@ class Spider(BaseSpider):
             pg = int(pg)
         except Exception:
             pg = 1
-        if pg > 1:
-            return {"list": []}
         out = []
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            futs = {ex.submit(self._search_one, src, key): src
+        ex = ThreadPoolExecutor(max_workers=8)
+        try:
+            futs = {ex.submit(self._search_one, src, key, pg): src
                     for src in _SOURCES}
             for fut in futs:
                 try:
-                    items = fut.result(timeout=8)
+                    items = fut.result(timeout=10)
                 except Exception:
                     continue
                 src = futs[fut]
@@ -3541,6 +3560,11 @@ class Spider(BaseSpider):
                     out.append(v)
                 if len(out) >= 160:
                     break
+        finally:
+            ex.shutdown(wait=False)
+        if not out and pg == 1:
+            out = [{"vod_id": "diag::d::search", "vod_name": "⚠️ 没搜到「%s」，各站源无结果或被拦" % key,
+                    "vod_pic": "", "vod_remarks": "诊断", "vod_content": ""}]
         return {"list": out}
 
     # ---------- 播放 ----------
@@ -3550,7 +3574,7 @@ class Spider(BaseSpider):
         if not src:
             return {"parse": 0, "playUrl": "", "url": "", "header": {}}
         try:
-            url, header = src.play(sid, ep)
+            url, header = _deadline(lambda: src.play(sid, ep), 13)
         except _SrcErr:
             return {"parse": 0, "playUrl": "", "url": "", "header": {}}
         except Exception:
