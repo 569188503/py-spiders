@@ -142,11 +142,12 @@ MIRRORS = {
 
 # App 真实视频接口（逆向自官方 macOS 客户端 Dart 快照，已实测可用）
 API_HOSTS = [
+    "https://sdapi.cfxyr5z.com/Pc",   # 非 Akamai（大陆/移动网络更稳，优先）
+    "http://sdapi.cfxyr5z.com/Pc",    # 同主机 HTTP 兜底（移动网 https 被拦时）
     "https://api.bp7kprw.com/Pc",     # Akamai
-    "https://sdapi.cfxyr5z.com/Pc",   # 非 Akamai 备用（大陆网络更稳）
-    "http://sdapi.cfxyr5z.com/Pc",    # 备用主机的 HTTP 兜底
     "https://api.yamkxn4.com/Pc",     # Akamai 备用
 ]
+GZ_VERSION = "20261223b"  # 诊断卡/分类里带版本号，确认手机加载的是新版还是壳缓存旧版
 # 播放地址防盗链：CDN 会校验 UA，浏览器 UA 会被 302 到失效占位页；
 # 必须用 App 的 UA（Dart/3.11 或 okhttp/4.12.0）取 m3u8
 PLAYER_UA = "Dart/3.11 (dart:io)"
@@ -325,6 +326,7 @@ class GuaziApi:
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": UA_APP, "Accept": "*/*"})
         self._good_host = None
+        self.diag = []  # 最近请求诊断(host/code/msg)，出问题截图看
 
     # ---------- HTTP ----------
     def _headers(self, with_token=True):
@@ -345,11 +347,17 @@ class GuaziApi:
                                            **{"User-Agent": UA_APP}),
                               timeout=timeout)
             try:
-                return base, r.json()
+                j = r.json()
             except ValueError:
-                return base, {"code": -1, "message": "非 JSON 响应",
-                              "raw": r.text[:300], "_http": r.status_code}
+                j = {"code": -1, "message": "非 JSON 响应",
+                     "raw": r.text[:200], "_http": r.status_code}
+            self.diag = (self.diag + ["%s %s code=%s %s" % (
+                base.split("/")[2], path, j.get("code"),
+                str(j.get("msg") or j.get("message") or "")[:40])])[-8:]
+            return base, j
         except Exception as e:
+            self.diag = (self.diag + ["%s %s 网络错误:%s" % (
+                base.split("/")[2], path, type(e).__name__)])[-8:]
             return base, {"code": -1, "message": "网络错误: %s" % type(e).__name__}
 
     def _post_raw(self, path, data=None, with_token=True, deadline=None, race=True):
@@ -462,8 +470,9 @@ class GuaziApi:
         body = {"phone_type": PHONE_TYPE, "uid": uid}
         if deadline is None:
             deadline = time.time() + 11
+        # signIn 同一 uid 并行竞速四主机(串行时移动网拦第一个就吃掉大半时限)
         j = self._post_raw("/Authentication/Device/signIn", body, with_token=False,
-                           deadline=deadline, race=False)
+                           deadline=deadline, race=True)
         data = (j or {}).get("data") or {}
         err = ""
         if not (j.get("code") == 200 and data.get("token")):
@@ -475,7 +484,7 @@ class GuaziApi:
                 # 可能已在别处注册成功 / 注册被限流：等 2 秒再用同一 uid 登录（不换 uid）
                 if deadline - time.time() > 4:
                     time.sleep(2.0)
-                j3 = self._post_raw("/Authentication/Device/signIn", body, with_token=False, deadline=deadline, race=False)
+                j3 = self._post_raw("/Authentication/Device/signIn", body, with_token=False, deadline=deadline, race=True)
                 data = (j3 or {}).get("data") or {}
                 j = j3 or j2
             else:
@@ -698,10 +707,19 @@ class Spider(_BaseSpider):
             self.api = GuaziApi(timeout=6.0, retries=2)
             self.last_error = str(e)
 
+    def _diag_text(self, what=""):
+        api = getattr(self, "api", None)
+        lines = ["瓜子影视诊断 v" + GZ_VERSION, what,
+                 "错误: " + (getattr(self, "last_error", "") or "无"),
+                 "好主机: " + str(getattr(api, "_good_host", None) or "未定"),
+                 "有token: " + ("是" if getattr(api, "token", "") else "否")]
+        lines += list(getattr(api, "diag", []) or [])[-6:]
+        return "\n".join(x for x in lines if x)
+
     def _diag_card(self, what):
-        err = getattr(self, "last_error", "") or ""
-        return [{"vod_id": "diag", "vod_name": "瓜子影视 诊断", "vod_pic": "",
-                 "vod_remarks": (what + " " + err)[:90]}]
+        return [{"vod_id": "diag", "vod_name": "瓜子影视诊断 v" + GZ_VERSION,
+                 "vod_pic": "", "vod_remarks": (what + " 点开截图")[:60],
+                 "vod_content": self._diag_text(what)}]
 
     def _ensure_api(self):
         if not getattr(self, "api", None):
@@ -739,8 +757,25 @@ class Spider(_BaseSpider):
         return [404, "text/plain", b""]
 
     # ---------- 首页 ----------
+    def _home_cache(self, vods=None):
+        path = os.path.join(tempfile.gettempdir(), "guazi_home_cache.json")
+        try:
+            if vods:
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(vods[:24], f, ensure_ascii=False)
+                return vods
+            if os.path.exists(path):
+                return json.load(open(path, encoding="utf-8")) or []
+        except Exception:
+            pass
+        return vods or []
+
     def _home_items(self, deadline=None):
         j = self.api.category_list(1, deadline=deadline)
+        if not isinstance(j, dict) or j.get("code") != 200:
+            self.last_error = "首页接口 code=%s %s" % (
+                (j or {}).get("code"), str((j or {}).get("msg") or (j or {}).get("message") or "")[:60])
+            return self._home_cache(), {}
         d = (j or {}).get("data") or {}
         vods, seen = [], set()
         for grp in d.get("list") or []:
@@ -749,6 +784,8 @@ class Spider(_BaseSpider):
                 if v and v["vod_id"] not in seen:
                     seen.add(v["vod_id"])
                     vods.append(v)
+        if vods:
+            self._home_cache(vods)
         return vods, d
 
     def homeContent(self, filter=False):
@@ -761,6 +798,11 @@ class Spider(_BaseSpider):
                 seen.add(tid)
                 classes.append({"type_id": tid, "type_name": name})
         add("home", "推荐")
+        # 静态分类兜底(2026-12-23 实测 pid)：接口/登录全挂时分类也必出，不白屏
+        for _tid, _nm in [("pid_3", "电影"), ("pid_4", "国产剧"), ("pid_16", "短剧"),
+                          ("pid_23656", "海外剧"), ("pid_5", "动漫"), ("pid_62344", "漫剧"),
+                          ("pid_6", "综艺")]:
+            add(_tid, _nm)
         vods, d = [], {}
         try:
             ip = (self.api.call("/Index/indexPid", {}, deadline=deadline) or {}).get("data") or []
@@ -778,10 +820,11 @@ class Spider(_BaseSpider):
                         grp.get("type") or "")
         except Exception as e:
             self.last_error = str(e)[:80]
+        add("diag", "诊断v" + GZ_VERSION)
         res = {"class": classes, "filters": {}}
-        if not filter:
-            # 首页 list 只出前24条：原先223条/211KB 撑爆列表渲染
-            res["list"] = vods[:24] or self._diag_card("首页列表失败")
+        # 无论 filter 真假都带 list：filterable=1 时壳传 True，
+        # 只等 homeVideoContent 的壳会显示没有任何内容(2026-12-23 手机实测)
+        res["list"] = vods[:24] or self._home_cache() or self._diag_card("首页列表失败")
         return res
 
     def homeVideoContent(self):
@@ -849,6 +892,9 @@ class Spider(_BaseSpider):
                 # 漫剧(62344) 这类分类 GetChoiceList 返回空，内容在 CategoryList(pid) 的分组里
                 if not (d.get("list") or []) and not int(d.get("total") or 0):
                     return self._category_from_groups(pid, pg, page_size, deadline=deadline)
+            if not isinstance(j, dict) or j.get("code") != 200:
+                self.last_error = "分类接口 code=%s %s" % (
+                    (j or {}).get("code"), str((j or {}).get("msg") or (j or {}).get("message") or "")[:60])
             d = (j or {}).get("data") or {}
             lst = d.get("list") or []
             total = int(d.get("total") or len(lst) or 0)
@@ -879,8 +925,8 @@ class Spider(_BaseSpider):
         else:
             vod_id = str(ids or "")
         if vod_id == "diag":
-            return {"list": [{"vod_id": "diag", "vod_name": "瓜子影视 诊断",
-                              "vod_pic": "", "vod_content": self.last_error or "接口/登录失败，稍后重试",
+            return {"list": [{"vod_id": "diag", "vod_name": "瓜子影视诊断 v" + GZ_VERSION,
+                              "vod_pic": "", "vod_content": self._diag_text("截图发回"),
                               "vod_play_from": "说明", "vod_play_url": "诊断$diag"}]}
         self._ensure_api()
         deadline = time.time() + 11
@@ -958,6 +1004,9 @@ class Spider(_BaseSpider):
         self._ensure_api()
         try:
             j = self.api.search(str(key or ""), page=pg, page_size=20, deadline=time.time() + 11)
+            if not isinstance(j, dict) or j.get("code") != 200:
+                self.last_error = "搜索接口 code=%s %s" % (
+                    (j or {}).get("code"), str((j or {}).get("msg") or (j or {}).get("message") or "")[:60])
             d = (j or {}).get("data") or {}
             lst = d.get("list") or []
             total = int(d.get("total") or len(lst) or 0)
