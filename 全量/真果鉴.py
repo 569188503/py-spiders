@@ -1177,10 +1177,22 @@ class _Guanguo(_Src):
         for i, e in enumerate(eps):
             if not isinstance(e, dict):
                 continue
-            clarity = e.get("videoClarityList") or e.get("video264ClarityList")
-            if clarity:
+            # 264 优先（壳子 H265 常黑屏），两表合并只存 name/url 对缩短 token
+            pairs, seen_u = [], set()
+            for lst, tag in ((e.get("video264ClarityList"), ""),
+                             (e.get("videoClarityList"), "H265")):
+                for it in lst or []:
+                    if not isinstance(it, dict) or not it.get("url"):
+                        continue
+                    u = _s(it["url"])
+                    if u in seen_u:
+                        continue
+                    seen_u.add(u)
+                    nm = _s(it.get("name") or it.get("clarity") or "原画")
+                    pairs.append([nm + tag if tag and tag not in nm else nm, u])
+            if pairs:
                 token = base64.b64encode(
-                    json.dumps(clarity).encode("utf-8")).decode("ascii")
+                    json.dumps(pairs).encode("utf-8")).decode("ascii")
             else:
                 token = _pick(e, "playUrl", "videoUrl", "url")
             if not token:
@@ -1198,19 +1210,26 @@ class _Guanguo(_Src):
 
     def play(self, sid, ep):
         ep = _s(ep)
+        hdr = {"User-Agent": "okhttp/5.1.0",
+               "Referer": self.BASE + "/", "Origin": self.BASE}
         if ep.startswith("http"):
-            return ep, {"User-Agent": "okhttp/5.1.0"}
+            return ep, hdr
         try:
             ps = json.loads(base64.b64decode(ep).decode("utf-8"))
         except Exception:
             raise _SrcErr("观果分集地址无效")
-        urls = []
+        # 全分辨率列出让用户选（参考短剧聚合围观写法：[名,url,名,url]）
+        flat = []
         for item in ps or []:
-            if isinstance(item, dict) and item.get("url"):
-                urls.append(_s(item["url"]))
-        if not urls:
+            if isinstance(item, (list, tuple)) and len(item) >= 2 and item[1]:
+                flat.extend([_s(item[0]) or "原画", _s(item[1])])
+            elif isinstance(item, dict) and item.get("url"):
+                flat.extend([_s(item.get("name") or "原画"), _s(item["url"])])
+        if not flat:
             raise _SrcErr("观果无播放地址")
-        return urls[-1], {"User-Agent": "okhttp/5.1.0"}
+        if len(flat) == 2:
+            return flat[1], hdr
+        return flat, hdr
 
 
 # ============================================================
@@ -3829,7 +3848,8 @@ class Spider(BaseSpider):
         except Exception as e:
             return {"parse": 0, "playUrl": "", "url": "", "header": {},
                     "msg": type(e).__name__}
-        out = {"parse": parse, "playUrl": "", "url": _s(url),
+        out = {"parse": parse, "playUrl": "",
+               "url": url if isinstance(url, list) else _s(url),
                "header": dict(header or {})}
         out.update(extra)
         return out
