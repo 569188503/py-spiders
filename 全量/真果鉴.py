@@ -579,12 +579,22 @@ def _split_pid(pid):
     return head, _uq(sid), _uq(ep)
 
 
-def _pic_proxy(pic):
+def _pic_proxy(pic, src_id=""):
     # 黄果图床 pic.hfdqcn.cn 封面是 AES-128-CBC 加密字节（非真图，
     # weserv 也 404），直给壳子不出图；走 localProxy 解密懒加载。
     p = _s(pic)
     if not p or p.startswith("data:"):
         return ""
+    if src_id == "hgv" and "hhsts.lkkwip.cn" in p:
+        main = globals().get("_MAIN_SPIDER")
+        try:
+            base = main.getProxyUrl() if main is not None else ""
+        except Exception:
+            base = ""
+        if base:
+            return (base + "&action=pic&kind=hgv&url="
+                    + urllib.parse.quote_plus(p) + "&f=cover.jpg")
+        return p
     if "pic.hfdqcn.cn" in p or "pic.qnlycc.cn" in p:
         p = p.replace("pic.qnlycc.cn", "pic.hfdqcn.cn")
         main = globals().get("_MAIN_SPIDER")
@@ -602,7 +612,7 @@ def _vod_item(src_id, sid, title, pic="", remark="", content=""):
     return {
         "vod_id": _did(src_id, sid),
         "vod_name": _s(title),
-        "vod_pic": _pic_proxy(pic),
+        "vod_pic": _pic_proxy(pic, src_id),
         "vod_remarks": _s(remark),
         "vod_content": _s(content),
     }
@@ -646,7 +656,7 @@ def _vod_detail(src, sid, title, pic="", remark="", content="",
     return {
         "vod_id": _did(src.id, sid),
         "vod_name": _s(title),
-        "vod_pic": _pic_proxy(pic),
+        "vod_pic": _pic_proxy(pic, src.id),
         "vod_remarks": _s(remark),
         "vod_content": _s(content),
         "vod_year": _s(year),
@@ -1633,156 +1643,495 @@ class _HuangguoAI(_Src):
 
 
 # ============================================================
-# 黄果视频 — HTML 解析，无登录
+# 黄果视频 — huangguo.tv 新站（旧 huangguo.video 已被 CF 403）
+# 官方入口 huangguo8.net / 发布页 huangguo6.net 指向 huangguo.tv
+# 与数个 CloudFront 入口；列表 /ai-short/page/N、详情 /detail/<slug>、
+# 分集 /play/<slug>/<chapter>，播放页 data-url 相对路径走
+# /api/h5/m3u8/<path>?ticket=... 签名清单。封面 hhsts 图床为
+# XOR 加密字节，走 localProxy 解密懒加载。付费集站方金币解锁，
+# 无播放地址时如实标注，不冒充免费。
 # ============================================================
 @_register
 class _HuangguoVideo(_Src):
     id = "hgv"
     name = "黄果视频"
-    cats = [("", "全部")]
-    BASE = "https://huangguo.video"
+    cats = [("ai-short", "最新更新"), ("ai-short?feed=hot", "当前热播"),
+            ("ai-short?feed=original", "独家原创"), ("ai-series", "AI剧集"),
+            ("rank", "排行榜"), ("more/bikan", "必看短剧"),
+            ("more/tuijian", "推荐"), ("more/rebang", "热榜"),
+            ("more/remenhaoju", "热门好剧"), ("more/manju", "漫剧"),
+            ("topic/jiating/1", "家庭"), ("topic/qianjin/1", "千金"),
+            ("topic/zhichang/1", "职场"), ("topic/fuchou/1", "复仇"),
+            ("topic/guzhuang/1", "古装"), ("topic/xuanyi/1", "悬疑"),
+            ("topic/bazong/1", "霸总"), ("topic/danvzhu/1", "大女主"),
+            ("topic/nanpin/1", "男频"), ("topic/chongsheng/1", "重生"),
+            ("topic/haomen/1", "豪门"), ("topic/nvpin/1", "女频"),
+            ("topic/chuanyue/1", "穿越"), ("topic/tianchong/1", "甜宠"),
+            ("topic/xianxia/1", "仙侠")]
+    BASES = ["https://huangguo.tv",
+             "https://d2bd2eg4am6pjq.cloudfront.net",
+             "https://d1kflcv91h32du.cloudfront.net",
+             "https://d33lkydzf93uef.cloudfront.net",
+             "https://d1uhriq7wv5xzh.cloudfront.net"]
+    PUBLISH = ["https://huangguo6.net", "https://huangguo8.net",
+               "https://huangguo1.net"]
+    _winner = ""
+    _winner_lock = threading.Lock()
 
-    def _headers(self):
-        return {"User-Agent": IPHONE_UA, "Referer": self.BASE + "/",
-                "Accept-Language": "zh-CN,zh;q=0.9"}
+    def _headers(self, base, referer_path="/"):
+        return {"User-Agent": IPHONE_UA,
+                "Referer": base + referer_path,
+                "Origin": base,
+                "Accept-Language": "zh-CN,zh;q=0.9",
+                "Accept-Encoding": "identity"}
 
-    def _cards(self, html):
+    def _http(self, url, base, timeout, referer_path="/", extra=None,
+              max_body=4 << 20):
+        headers = self._headers(base, referer_path)
+        if extra:
+            headers.update(extra)
+        req = urllib.request.Request(url, headers=headers)
+        status, body, final = 0, b"", url
+        try:
+            with urllib.request.urlopen(req, timeout=max(0.5, timeout)) as r:
+                status, final = r.status, r.geturl()
+                try:
+                    body = r.read(max_body + 1)
+                except Exception as e:
+                    body = getattr(e, "partial", b"") or b""
+                    if not body:
+                        raise
+        except urllib.error.HTTPError as e:
+            status = e.code
+            try:
+                body = e.read(max_body + 1)
+            except Exception as e2:
+                body = getattr(e2, "partial", b"") or b""
+            final = e.geturl() or url
+        if len(body) > max_body:
+            body = body[:max_body]
+        if body[:2] == b"\x1f\x8b":
+            try:
+                body = gzip.decompress(body)
+            except Exception:
+                try:
+                    import zlib
+                    body = zlib.decompressobj(31).decompress(body)
+                except Exception:
+                    pass
+        return status, body, final
+
+    def _valid(self, kind, status, text):
+        if status != 200 or len(text) < 1000 or _cf_blocked(text):
+            return False
+        if kind == "list":
+            return "poster-card" in text and "/detail/" in text
+        if kind == "detail":
+            return ("detail-episode" in text
+                    or "data-playlet-slug" in text)
+        if kind == "play":
+            return ("dplayer-video" in text or "data-can-watch" in text)
+        return "黄果" in text
+
+    def _remember(self, base):
+        with self._winner_lock:
+            _HuangguoVideo._winner = base
+
+    def _race(self, path, kind, bases, deadline, errors):
+        result = {}
+        done = threading.Event()
+        lock = threading.Lock()
+
+        def worker(base):
+            remain = deadline - time.time()
+            if remain <= 0.3:
+                return
+            try:
+                status, body, _final = self._http(
+                    base + path, base, min(7.0, remain), path)
+                text = body.decode("utf-8", "ignore")
+                if self._valid(kind, status, text):
+                    with lock:
+                        if not result:
+                            result["base"] = base
+                            result["text"] = text
+                    done.set()
+                else:
+                    with lock:
+                        errors.append("%s:HTTP%s" % (
+                            urllib.parse.urlparse(base).hostname, status))
+            except Exception as e:
+                with lock:
+                    errors.append("%s:%s" % (
+                        urllib.parse.urlparse(base).hostname,
+                        type(e).__name__))
+
+        threads = []
+        for base in bases:
+            t = threading.Thread(target=worker, args=(base,), daemon=True)
+            try:
+                t.start()
+            except Exception:
+                worker(base)
+                if result:
+                    break
+                continue
+            if t.ident is not None:
+                threads.append(t)
+        done.wait(max(0.0, deadline - time.time()))
+        if result:
+            self._remember(result["base"])
+            return result["base"], result["text"]
+        return "", ""
+
+    def _discover(self, deadline):
+        found = []
+        lock = threading.Lock()
+
+        def worker(pub):
+            remain = deadline - time.time()
+            if remain <= 0.3:
+                return
+            try:
+                status, body, _f = self._http(pub + "/", pub,
+                                              min(3.0, remain))
+                if status != 200:
+                    return
+                text = body.decode("utf-8", "ignore").replace("\\/", "/")
+                vals = re.findall(
+                    r"https://(?:huangguo\.tv|[a-z0-9-]+\.cloudfront\.net)"
+                    r"(?=[\"'/\s<>])", text, re.I)
+                with lock:
+                    for v in vals:
+                        if v not in found:
+                            found.append(v)
+            except Exception:
+                pass
+
+        threads = []
+        for pub in self.PUBLISH:
+            t = threading.Thread(target=worker, args=(pub,), daemon=True)
+            try:
+                t.start()
+                if t.ident is not None:
+                    threads.append(t)
+            except Exception:
+                worker(pub)
+        end = min(deadline, time.time() + 3.0)
+        for t in threads:
+            t.join(max(0.0, end - time.time()))
+        return found
+
+    def _fetch(self, path, kind):
+        deadline = time.time() + 11.0
+        errors = []
+        with self._winner_lock:
+            winner = _HuangguoVideo._winner
+        tried = []
+        if winner:
+            tried.append(winner)
+            try:
+                status, body, _f = self._http(
+                    winner + path, winner,
+                    min(5.0, max(0.5, deadline - time.time())), path)
+                text = body.decode("utf-8", "ignore")
+                if self._valid(kind, status, text):
+                    return winner, text
+                errors.append("%s:HTTP%s" % (
+                    urllib.parse.urlparse(winner).hostname, status))
+            except Exception as e:
+                errors.append("%s:%s" % (
+                    urllib.parse.urlparse(winner).hostname,
+                    type(e).__name__))
+            bases = [b for b in self.BASES if b not in tried]
+            base, text = self._race(path, kind, bases, deadline, errors)
+            tried.extend(bases)
+        else:
+            race_deadline = min(deadline, time.time() + 7.5)
+            base, text = self._race(path, kind, list(self.BASES),
+                                    race_deadline, errors)
+            tried.extend(self.BASES)
+        if text:
+            return base, text
+        if time.time() < deadline - 0.5:
+            fresh = [b for b in self._discover(deadline - 0.5)
+                     if b not in tried]
+            if fresh:
+                base, text = self._race(path, kind, fresh, deadline, errors)
+                if text:
+                    return base, text
+        raise _SrcErr("黄果视频线路全挂（%s），域名可能被移动拦，"
+                      "挂VPN或稍后重试" % ("、".join(errors[:5]) or "超时"))
+
+    def _attr(self, tag, name):
+        import html as _html
+        m = re.search(r"(?is)\b%s=[\"']([^\"']*)[\"']" % re.escape(name),
+                      tag or "")
+        return _html.unescape(m.group(1)).strip() if m else ""
+
+    def _cards(self, base, html_text):
+        import html as _html
+        items, seen = [], set()
         blocks = re.findall(
-            r'''(?is)<article\b[^>]*class=["'][^"']*\bvideo-card\b[^"']*["'][^>]*>.*?</article>''',
-            html)
-        if not blocks:
-            blocks = re.findall(r"(?is)<article\b[^>]*video-card.*?</article>",
-                                html)
-        items = []
+            r"(?is)<a\b[^>]*class=[\"'][^\"']*\bposter-card\b[^\"']*[\"'][^>]*>.*?</a>",
+            html_text)
         for b in blocks:
-            m = re.search(
-                r'''(?is)<a\b[^>]*href=["']([^"']*/(?:series|video)/([^"'/?#]+)[^"']*)["'][^>]*>''',
-                b)
+            open_tag = b[:b.find(">") + 1]
+            href = self._attr(open_tag, "href")
+            m = re.search(r"/detail/([^/?#]+)", href)
             if not m:
                 continue
-            sid = m.group(1).strip().strip("/")
-            if sid.startswith("http"):
-                sid = urllib.parse.urlparse(sid).path.strip("/")
-            title = ""
-            tm = re.search(r'''(?is)(?:title|alt|aria-label)=["']([^"']+)["']''', b)
-            if tm:
-                title = tm.group(1).strip()
+            slug = urllib.parse.unquote(m.group(1))
+            if slug in seen:
+                continue
+            seen.add(slug)
+            title = self._attr(open_tag, "data-track-item-name")
             if not title:
-                title = _strip_tags(b)[:60]
+                tm = re.search(
+                    r"(?is)class=[\"'][^\"']*poster-card-title[^\"']*[\"'][^>]*>(.*?)</div>",
+                    b)
+                title = _strip_tags(tm.group(1)) if tm else ""
+            if not title:
+                continue
             pic = ""
-            im = re.search(r'''(?is)<img\b[^>]*?(?:data-src|data-original|src)=["']([^"']+)["']''', b)
+            im = re.search(
+                r"(?is)<img\b[^>]*class=[\"'][^\"']*poster-cover-img[^\"']*[\"'][^>]*>",
+                b)
             if im:
-                pic = _abs(self.BASE, im.group(1))
-            desc = ""
-            dm = re.search(r'''(?is)(?:data-description|description)=["']([^"']+)["']''', b)
-            if dm:
-                desc = dm.group(1)
+                pic = self._attr(im.group(0), "data-src") or \
+                    self._attr(im.group(0), "src")
+            if "placeholder" in pic:
+                pic = ""
+            pic = _abs(base, pic) if pic else ""
             remark = ""
-            rm = re.search(r'''(?is)class=["'][^"']*(?:bg-black/55|text-gold-dim)[^"']*["'][^>]*>(.*?)<''', b)
+            rm = re.search(
+                r"(?is)class=[\"'][^\"']*episode-badge[^\"']*[\"'][^>]*>(.*?)</div>",
+                b)
             if rm:
                 remark = _strip_tags(rm.group(1))
-            items.append(_vod_item(self.id, sid, title, pic, remark, desc))
+            if "home-corner-badge--free" in b:
+                remark = (remark + " · 免费").strip(" ·")
+            desc = ""
+            dm = re.search(
+                r"(?is)class=[\"'][^\"']*poster-card-subtitle[^\"']*[\"'][^>]*>(.*?)</div>",
+                b)
+            if dm:
+                desc = _html.unescape(_strip_tags(dm.group(1)))[:300]
+            items.append(_vod_item(self.id, slug, _html.unescape(title),
+                                   pic, remark, desc))
         return items
 
+    def _page_path(self, catid, pg):
+        path = "/" + _s(catid).strip("/") if _s(catid) else "/ai-short"
+        if pg > 1:
+            if "?" in path:
+                head, _, query = path.partition("?")
+                path = "%s/page/%d?%s" % (head, pg, query)
+            else:
+                path = "%s/page/%d" % (path, pg)
+        return path
+
+    def _list(self, path, pg):
+        base, text = self._fetch(path, "list")
+        items = self._cards(base, text)
+        if not items:
+            raise _SrcErr("黄果视频列表解析为空，站结构可能变化")
+        total = 0
+        m = re.search(r'data-pagination[^>]*data-total="(\d+)"', text)
+        if m:
+            total = int(m.group(1))
+        return items, bool(total and pg < total)
+
     def cat(self, catid, pg):
-        url = self.BASE + "/videos?page=%d" % pg
-        if catid:
-            url += "&category=" + _q(catid)
-        html = self.sess.get_text(url, headers=self._headers())
-        if _cf_blocked(html):
-            raise _SrcErr("%s被 Cloudflare 拦截，换网络或稍后重试" % self.name)
-        items = self._cards(html)
-        return items, len(items) >= 20
+        return self._list(self._page_path(catid, pg), pg)
+
+    def search(self, key, pg):
+        path = "/search/" + _q(key)
+        if pg > 1:
+            path += "/page/%d" % pg
+        return self._list(path, pg)
 
     def detail(self, sid):
-        if not sid.startswith(("series/", "video/")):
-            sid = "series/" + sid
-        url = self.BASE + "/" + sid
-        html = self.sess.get_text(url, headers=self._headers())
-        if _cf_blocked(html):
-            raise _SrcErr("%s被 Cloudflare 拦截，换网络或稍后重试" % self.name)
+        import html as _html
+        slug = _s(sid).strip("/")
+        slug = re.sub(r"^(?:series|video|detail)/", "", slug)
+        slug = slug.split("/")[0]
+        if not slug:
+            raise _SrcErr("黄果视频详情地址无效，请刷新列表")
+        base, text = self._fetch("/detail/" + _q(slug), "detail")
         title = ""
-        m = re.search(r"(?is)<title[^>]*>(.*?)</title>", html)
+        m = re.search(
+            r"(?is)<h1\b[^>]*class=[\"'][^\"']*detail-title[^\"']*[\"'][^>]*>(.*?)</h1>",
+            text)
         if m:
-            title = _strip_tags(m.group(1)).split("_")[0].split("-")[0].strip()
+            title = _html.unescape(_strip_tags(m.group(1)))
+        if not title:
+            m = re.search(
+                r"(?is)<meta[^>]+property=[\"']og:title[\"'][^>]+content=[\"']([^\"']*)[\"']",
+                text)
+            title = _html.unescape(m.group(1)) if m else slug
         pic = ""
-        m = re.search(r'''(?is)<meta[^>]+property=["']og:image["'][^>]+content=["'](.*?)["']''', html)
+        m = re.search(
+            r"(?is)<img\b[^>]*class=[\"'][^\"']*detail-cover[^\"']*[\"'][^>]*>",
+            text)
         if m:
-            pic = _abs(self.BASE, m.group(1))
+            pic = self._attr(m.group(0), "data-src")
+        if not pic:
+            m = re.search(
+                r"(?is)<meta[^>]+property=[\"']og:image[\"'][^>]+content=[\"']([^\"']*)[\"']",
+                text)
+            pic = _html.unescape(m.group(1)) if m else ""
+        pic = _abs(base, pic) if pic and "placeholder" not in pic else ""
+        desc = ""
+        m = re.search(
+            r"(?is)class=[\"'][^\"']*detail-intro[\"'][^>]*>(.*?)</p>",
+            text)
+        if m:
+            desc = _html.unescape(_strip_tags(m.group(1)))
+            desc = re.sub(r"^简介[:：]\s*", "", desc)
+        status = ""
+        m = re.search(
+            r"(?is)detail-episodes-status[^>]*>\s*<span>(.*?)</span>",
+            text)
+        if m:
+            status = _strip_tags(m.group(1))
         chapters = []
-        if sid.startswith("series/"):
-            blocks = re.findall(
-                r'''(?is)<article\b[^>]*class=["'][^"']*\bvideo-card\b[^"']*["'][^>]*>.*?</article>''',
-                html)
-            for b in blocks:
-                m = re.search(r'''(?is)<a\b[^>]*href=["']([^"']*video/[^"']*)["']''', b)
-                if not m:
-                    continue
-                hm = re.search(r'''data-hls=["']([^"']+)["']''', b)
-                media = _abs(self.BASE, hm.group(1)) if hm else ""
-                if not media:
-                    continue
-                tm = re.search(r'''(?is)(?:title|alt|aria-label)=["']([^"']+)["']''', b)
-                t = tm.group(1).strip() if tm else _strip_tags(b)[:40]
-                chapters.append((media, t or ("第%d集" % (len(chapters) + 1))))
-            chapters.sort(key=lambda x: _ep_no(x[1]))
-            if not chapters:
-                # data-hls 没了就留分集页链接，play 时现抓现抠
-                seen2 = set()
-                for href in re.findall(
-                        r'''(?is)<a\b[^>]*href=["']([^"']*video/[^"']*)["']''',
-                        html):
-                    href = _abs(self.BASE, href.strip())
-                    if href in seen2 or href.rstrip("/") == url.rstrip("/"):
-                        continue
-                    seen2.add(href)
-                    chapters.append((href, "第%d集" % (len(chapters) + 1)))
-        else:
-            m = re.search(r'''data-hls=["']([^"']+)["']''', html)
-            if m:
-                chapters = [(_abs(self.BASE, m.group(1)), "正片")]
+        for tag in re.findall(
+                r"(?is)<a\b[^>]*class=[\"'][^\"']*\bdetail-episode\b[^\"']*[\"'][^>]*>",
+                text):
+            ep_no = self._attr(tag, "data-ep")
+            href = self._attr(tag, "href")
+            chapter_id = self._attr(tag, "data-chapter-id")
+            coins = self._attr(tag, "data-single-coins")
+            pm = re.search(r"/play/([^/]+)/([^/?#]+)", href)
+            if pm:
+                key = "play/%s/%s" % (pm.group(1), pm.group(2))
+            elif chapter_id:
+                key = "play/%s/%s" % (slug, chapter_id)
             else:
-                chapters = [(url, "正片")]
-        if not chapters:
-            raise _SrcErr("黄果视频未找到分集")
-        return _vod_detail(self, sid, title or sid, pic,
-                           ("全%d集" % len(chapters)), "",
-                           chapters=chapters)
+                continue
+            try:
+                n = int(ep_no)
+            except Exception:
+                n = len(chapters) + 1
+            label = "第%d集" % n
+            if coins and coins != "0":
+                label += "（%s金币）" % coins
+            chapters.append((n, key, label))
+        chapters.sort(key=lambda x: x[0])
+        seen, uniq = set(), []
+        for _n, key, label in chapters:
+            if key in seen:
+                continue
+            seen.add(key)
+            uniq.append((key, label))
+        if not uniq:
+            raise _SrcErr("黄果视频未找到分集，站结构可能变化")
+        return _vod_detail(self, slug, title, pic,
+                           status or ("全%d集" % len(uniq)), desc,
+                           chapters=uniq)
+
+    def _media_url(self, base, raw):
+        raw = _s(raw).replace("\\/", "/")
+        if raw.startswith(("http://", "https://")):
+            return raw
+        path = raw.lstrip("/")
+        if path.startswith("api/h5/m3u8/"):
+            return base + "/" + path
+        if path.startswith("h5/m3u8/"):
+            return base + "/api/" + path
+        return base + "/api/h5/m3u8/" + path
+
+    def _probe_media(self, base, raw, referer_path):
+        url = self._media_url(base, raw)
+        try:
+            status, body, _f = self._http(
+                url, base, 4.0, referer_path,
+                extra={"Range": "bytes=0-4095",
+                       "Accept": "application/vnd.apple.mpegurl,*/*"},
+                max_body=65536)
+            head = body[:64].decode("utf-8", "ignore").lstrip("\ufeff \r\n")
+            if status in (200, 206) and (head.startswith("#EXTM3U")
+                                         or ".mp4" in url):
+                return url, status, True
+            return url, status, False
+        except Exception as e:
+            return url, type(e).__name__, False
 
     def play(self, sid, ep):
         import html as _html
         ep = _html.unescape(_s(ep)).replace("\\/", "/")
-        header = {"Referer": self.BASE + "/", "User-Agent": IPHONE_UA}
-        if ".m3u8" in ep or ".mp4" in ep:
-            return _abs(self.BASE, ep), header
-        if ep.startswith("http") or ep.startswith("/"):
-            # 分集页：现抓抠 data-hls / m3u8（旧版只认直链，页链接直接报错）
-            url = _abs(self.BASE, ep)
-            html = self.sess.get_text(url, headers=self._headers())
-            if _cf_blocked(html):
-                raise _SrcErr("黄果视频被 Cloudflare 拦截，换网络或稍后重试")
-            m = re.search(r'''data-hls=["']([^"']+)["']''', html)
-            if not m:
-                m = re.search(
-                    r"""["']([^"']+\.(?:m3u8|mp4)[^"']*)["']""", html)
+        slug = re.sub(r"^(?:series|video|detail)/", "", _s(sid).strip("/"))
+        slug = slug.split("/")[0]
+        if (".m3u8" in ep or ".mp4" in ep) and "/play/" not in ep:
+            base = _HuangguoVideo._winner or self.BASES[0]
+            if ep.startswith(("http://", "https://")):
+                parsed = urllib.parse.urlparse(ep)
+                if parsed.hostname == "huangguo.video":
+                    ep = parsed.path + ("?" + parsed.query
+                                        if parsed.query else "")
+                else:
+                    return ep, self._headers(base)
+            url, _st, ok = self._probe_media(base, ep, "/")
+            if ok:
+                return url, self._headers(base)
+            for alt in self.BASES:
+                if alt == base:
+                    continue
+                url, _st, ok = self._probe_media(alt, ep, "/")
+                if ok:
+                    self._remember(alt)
+                    return url, self._headers(alt)
+            raise _SrcErr("黄果视频旧播放地址已失效，请刷新详情重进")
+        pm = re.search(r"(?:^|/)play/([^/]+)/([^/?#]+)", ep)
+        if pm:
+            play_path = "/play/%s/%s" % (pm.group(1), pm.group(2))
+        elif ep.isdigit() and slug:
+            play_path = "/play/%s/%s" % (slug, ep)
+        elif slug:
+            play_path = "/play/" + _q(slug)
+        else:
+            raise _SrcErr("黄果视频分集地址无效，请刷新详情")
+        base, text = self._fetch(play_path, "play")
+        raw = ""
+        m = re.search(
+            r"(?is)class=[\"'][^\"']*dplayer-video[^\"']*[\"'][^>]*>",
+            text)
+        if m:
+            raw = self._attr(m.group(0), "data-url")
+        if not raw:
+            m = re.search(
+                r"data-url=[\"']([^\"']+\.(?:m3u8|mp4)[^\"']*)[\"']",
+                text)
+            raw = _html.unescape(m.group(1)) if m else ""
+        if not raw:
+            coins = ""
+            m = re.search(r'data-single-coins="([^"]*)"', text)
             if m:
-                return _abs(self.BASE, _html.unescape(m.group(1))), header
-            raise _SrcErr("黄果视频未找到播放地址")
-        raise _SrcErr("黄果视频分集地址无效")
-
-    def search(self, key, pg):
-        items = []
-        for p in (1, 2):
-            try:
-                rows, _ = self.cat("", p)
-            except Exception:
-                break
-            for v in rows:
-                if key in v["vod_name"]:
-                    items.append(v)
-            if len(items) >= 30:
-                break
-        return items[:30], False
+                coins = m.group(1)
+            if 'data-need-vip="1"' in text:
+                raise _SrcErr("黄果视频该集需VIP，站方未给播放地址")
+            if coins and coins != "0":
+                raise _SrcErr("黄果视频该集需%s金币解锁，"
+                              "站方未给播放地址" % coins)
+            raise _SrcErr("黄果视频未找到播放地址，可能需解锁")
+        header = self._headers(base, play_path)
+        url, status, ok = self._probe_media(base, raw, play_path)
+        if ok:
+            return url, header
+        last_status = status
+        for alt in self.BASES:
+            if alt == base:
+                continue
+            url2, status2, ok2 = self._probe_media(alt, raw, play_path)
+            last_status = status2
+            if ok2:
+                self._remember(alt)
+                return url2, self._headers(alt, play_path)
+        if isinstance(last_status, int) and last_status in (401, 403, 404):
+            raise _SrcErr("黄果视频播放清单探活失败 HTTP%s，"
+                          "签名可能过期，请刷新详情" % last_status)
+        return url, header
 
 
 # ============================================================
@@ -3735,6 +4084,8 @@ class Spider(BaseSpider):
         # 黄果封面 AES-128-CBC 加密（key/IV 同玩物/91JAV/黄果短剧），
         # 纯 Python AES 解（壳里没 Crypto 也能跑），懒加载不内嵌。
         url = urllib.parse.unquote(_s(param.get("url")))
+        if _s(param.get("kind")) == "hgv" or "hhsts.lkkwip.cn" in url:
+            return self._hgv_pic_proxy(url)
         url = url.replace("pic.qnlycc.cn", "pic.hfdqcn.cn")
         if not url.startswith("http"):
             return [404, "text/plain; charset=utf-8", b"bad pic url"]
@@ -3761,6 +4112,50 @@ class Spider(BaseSpider):
                 return [200, "image/jpeg", out]
         except Exception:
             pass
+        return [502, "text/plain; charset=utf-8", b"pic decrypt failed"]
+
+    def _hgv_pic_proxy(self, url):
+        # 黄果视频封面 XOR 加密（站 imgDecypt.js）：magic 头全长 XOR
+        # 0xa3，或前 100 字节 XOR '2019ysapp7527'；真图直返。
+        host = urllib.parse.urlparse(url).hostname or ""
+        if host != "hhsts.lkkwip.cn":
+            return [404, "text/plain; charset=utf-8", b"bad pic host"]
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": IPHONE_UA,
+                "Referer": "https://huangguo.tv/"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                content = r.read(8 << 20)
+        except Exception as e:
+            return [502, "text/plain; charset=utf-8",
+                    ("pic fetch error: %s" % e).encode("utf-8")]
+
+        def _mime(b):
+            if b[:3] == b"\xff\xd8\xff":
+                return "image/jpeg"
+            if b[:8] == b"\x89PNG\r\n\x1a\n":
+                return "image/png"
+            if b[:6] in (b"GIF87a", b"GIF89a"):
+                return "image/gif"
+            if b[:4] == b"RIFF" and b[8:12] == b"WEBP":
+                return "image/webp"
+            return ""
+
+        mime = _mime(content)
+        if mime:
+            return [200, mime, content]
+        magic = bytes([0x88, 0xA8, 0x30, 0xCB, 0x10, 0x76])
+        if content.startswith(magic):
+            out = bytes(c ^ 0xA3 for c in content[len(magic):])
+        else:
+            key = b"2019ysapp7527"
+            buf = bytearray(content)
+            for i in range(min(100, len(buf))):
+                buf[i] ^= key[i % len(key)]
+            out = bytes(buf)
+        mime = _mime(out)
+        if mime:
+            return [200, mime, out]
         return [502, "text/plain; charset=utf-8", b"pic decrypt failed"]
 
     def isVideoFormat(self, url):
