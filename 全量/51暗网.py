@@ -1,81 +1,207 @@
-#!/usr/bin/env python3
+#!/usr/bin/python
 # -*- coding: utf-8 -*-
 """
-Address：https://51aw23.com/
-Descript：51暗网 - 黑料吃瓜图文站,内嵌 DPlayer 视频
-Author：drpy-writer
+51暗网 TVBox py源
+入口 https://51awn15.com 跳导航页,线路 chair/bend/after.axjojoqyz.cc 等
+2026-12-23 提速版: 前4线路并行竞速/90秒页缓存/封面400px缩略+缓存
+2026-12-23 实测: 首页/分类/搜索/详情通,播放 data-config m3u8 直连,封面 AES 加密走 localProxy 解密
+分类按站上导航 20 个,排除暗网校园(xycg)后 19 个
 """
-import base64
-import json
-import time
-import re
 import sys
+import re
+import json
+import base64
+import ssl
+import gzip
+import threading
+import time
 from html import unescape
 from urllib.parse import quote, urljoin
-
-import requests
-from Crypto.Cipher import AES
-from Crypto.Util.Padding import unpad
+import urllib.request
+import urllib.error
 
 sys.path.append('..')
-from base.spider import Spider as BaseSpider
+try:
+    _SSL = ssl.create_default_context()
+    _SSL.check_hostname = False
+    _SSL.verify_mode = ssl.CERT_NONE
+except Exception:
+    _SSL = None
+try:
+    from base.spider import Spider as _Base
+except Exception:
+    class _Base:
+        pass
+try:
+    from Crypto.Cipher import AES
+    from Crypto.Util.Padding import unpad
+    HAS_CRYPTO = True
+except Exception:
+    HAS_CRYPTO = False
+
+def _gmul(a, b):
+    p = 0
+    for _ in range(8):
+        if b & 1:
+            p ^= a
+        hi = a & 0x80
+        a = (a << 1) & 0xFF
+        if hi:
+            a ^= 0x1B
+        b >>= 1
+    return p
 
 
-class Spider(BaseSpider):
-    name = "51aw"
-    base_url = "https://burden.gtrazibvz.com"
-    site_url = "https://51aw23.com"
+def _build_tables():
+    exp = [0] * 512
+    log = [0] * 256
+    x = 1
+    for i in range(255):
+        exp[i] = x
+        log[x] = i
+        x = _gmul(x, 3)
+    for i in range(255, 512):
+        exp[i] = exp[i - 255]
+    sbox = [0] * 256
+    for a in range(256):
+        inv = 0 if a == 0 else exp[255 - log[a]]
+        s = inv
+        for _ in range(4):
+            inv = ((inv << 1) | (inv >> 7)) & 0xFF
+            s ^= inv
+        sbox[a] = s ^ 0x63
+    inv_sbox = [0] * 256
+    for i, v in enumerate(sbox):
+        inv_sbox[v] = i
+    return sbox, inv_sbox
 
-    class_name = [
-        "今日吃瓜", "全网热搜", "暗网爆料", "暗网网红", "每日大赛",
-        "AI短剧", "暗网反差", "暗网校园", "暗网乱伦", "暗网视频",
-        "海外大片", "暗网AV解说", "暗网猎奇", "探花偷拍", "每日top",
-        "寸止挑战", "动漫天堂", "暗史档案", "世界杯",
+
+_SBOX, _INV_SBOX = _build_tables()
+_RCON = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36]
+# 解密 MixColumns 的固定乘数查表（省去每字节 8 轮位运算，提速数倍）
+_GMUL9 = [_gmul(x, 9) for x in range(256)]
+_GMUL11 = [_gmul(x, 11) for x in range(256)]
+_GMUL13 = [_gmul(x, 13) for x in range(256)]
+_GMUL14 = [_gmul(x, 14) for x in range(256)]
+
+
+def _expand_key(key):
+    w = [list(key[i * 4:i * 4 + 4]) for i in range(4)]
+    for i in range(4, 44):
+        t = list(w[i - 1])
+        if i % 4 == 0:
+            t = t[1:] + t[:1]
+            t = [_SBOX[b] for b in t]
+            t[0] ^= _RCON[i // 4 - 1]
+        w.append([w[i - 4][j] ^ t[j] for j in range(4)])
+    return [sum((w[r * 4 + c] for c in range(4)), []) for r in range(11)]
+
+
+def _dec_block(b, rk):
+    s = [b[i] ^ rk[10][i] for i in range(16)]
+    for rnd in range(9, 0, -1):
+        t = s[:]
+        for r in range(1, 4):
+            row = [s[r + 4 * c] for c in range(4)]
+            row = row[-r:] + row[:-r]
+            for c in range(4):
+                t[r + 4 * c] = row[c]
+        s = [_INV_SBOX[x] for x in t]
+        s = [s[i] ^ rk[rnd][i] for i in range(16)]
+        t = s[:]
+        for c in range(4):
+            a0, a1, a2, a3 = s[4 * c], s[4 * c + 1], s[4 * c + 2], s[4 * c + 3]
+            t[4 * c + 0] = _GMUL14[a0] ^ _GMUL11[a1] ^ _GMUL13[a2] ^ _GMUL9[a3]
+            t[4 * c + 1] = _GMUL9[a0] ^ _GMUL14[a1] ^ _GMUL11[a2] ^ _GMUL13[a3]
+            t[4 * c + 2] = _GMUL13[a0] ^ _GMUL9[a1] ^ _GMUL14[a2] ^ _GMUL11[a3]
+            t[4 * c + 3] = _GMUL11[a0] ^ _GMUL13[a1] ^ _GMUL9[a2] ^ _GMUL14[a3]
+        s = t
+    t = s[:]
+    for r in range(1, 4):
+        row = [s[r + 4 * c] for c in range(4)]
+        row = row[-r:] + row[:-r]
+        for c in range(4):
+            t[r + 4 * c] = row[c]
+    s = [_INV_SBOX[x] for x in t]
+    return bytes(s[i] ^ rk[0][i] for i in range(16))
+
+
+def _py_aes_cbc_decrypt(key, iv, data):
+    """纯 Python AES-128-CBC 解密 + PKCS7 去填充；失败返回 None。"""
+    try:
+        if not data or len(data) % 16:
+            return None
+        rk = _expand_key(bytes(key))
+        out = bytearray()
+        prev = bytes(iv)
+        for i in range(0, len(data), 16):
+            blk = bytes(data[i:i + 16])
+            dec = _dec_block(blk, rk)
+            out += bytes(a ^ b for a, b in zip(dec, prev))
+            prev = blk
+        if not out:
+            return None
+        n = out[-1]
+        if n < 1 or n > 16 or out[-n:] != bytes([n]) * n:
+            return None
+        return bytes(out[:-n])
+    except Exception:
+        return None
+
+
+class Spider(_Base):
+    name = "51暗网"
+    PUBLISH = "https://51awn15.com"
+    HOSTS = [
+        "https://chair.axjojoqyz.cc",
+        "https://bend.axjojoqyz.cc",
+        "https://after.axjojoqyz.cc",
+        "https://after.tcrhjtis.cc",
+        "https://assign.tcrhjtis.cc",
+        "https://actress.tcrhjtis.cc",
+        "https://d1k5xjb7optcv0.cloudfront.net",
+        "https://51aw.com",
     ]
-    class_url = [
-        "jrrg", "qwrs", "awcg", "dywh", "mrds",
-        "aidj", "fcll", "xycg", "anwangluanlun", "sxzq",
-        "hwaw", "awdz", "awlq", "tanhua", "meiri-top",
-        "cunzhi", "dmtt", "dark-history", "sjb",
+    CLASSES = [
+        ("jrrg", "今日吃瓜"), ("qwrs", "全网热搜"), ("awcg", "暗网爆料"),
+        ("dywh", "暗网网红"), ("whhj", "网黄合集"), ("mrds", "每日大赛"),
+        ("meiri-top", "每日top"), ("aidj", "AI短剧"), ("dmtt", "动漫天堂"),
+        ("fcll", "暗网反差"), ("anwangluanlun", "暗网乱伦"), ("hwaw", "海外大片"),
+        ("sxzq", "暗网视频"), ("awdz", "暗网AV解说"), ("cunzhi", "寸止挑战"),
+        ("awlq", "暗网猎奇"), ("sjb", "暗网怪谈"), ("dark-history", "暗史档案"),
+        ("tanhua", "精选探花"),
     ]
-
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    }
-    timeout = 15
-    page_size = 20
+    UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    BAD = ("萝莉", "幼女", "未成年", "小学生", "初中生", "儿童色情")
+    _win_host = ""
+    _html_cache = {}  # path -> (ts, host, html) 90秒,首页/返回秒开
+    _img_cache = {}   # url -> (mime, bytes) 封面解密缩略缓存
 
     def __init__(self):
         try:
             super().__init__()
         except Exception:
             pass
-        self.host = self.base_url
-        self.session = requests.Session()
-        self._line_checked = False
-        self._selecting_line = False
+        self.host = Spider._win_host or self.HOSTS[0]
+        self._diag = ""
+        self._ext_host = ""
 
     def getName(self):
         return self.name
 
-    def init(self, extend=''):
+    def init(self, extend=""):
         try:
-            config = extend if isinstance(extend, dict) else json.loads(extend or '{}')
+            cfg = extend if isinstance(extend, dict) else json.loads(extend or "{}")
         except Exception:
-            config = {}
-        host = str(config.get('host') or config.get('siteUrl') or '').strip().rstrip('/')
-        self._diag = ""
-        if host.startswith(('http://', 'https://')):
+            cfg = {}
+        host = str(cfg.get("host") or cfg.get("siteUrl") or "").strip().rstrip("/")
+        if host.startswith(("http://", "https://")):
+            self._ext_host = host
             self.host = host
-            self._line_checked = True
-        # init 不联网:原发布页8s+逐线路6s串行;首次取页并行竞速选线
         return None
 
     def destroy(self):
-        try:
-            self.session.close()
-        except Exception:
-            pass
+        pass
 
     def getDependence(self):
         return []
@@ -84,513 +210,340 @@ class Spider(BaseSpider):
         return 0
 
     def isVideoFormat(self, url):
-        return any(x in str(url or '').lower() for x in ('.m3u8', '.mp4', '.m3u', '.mpd'))
+        return any(x in str(url or "").lower() for x in (".m3u8", ".mp4", ".m3u", ".mpd"))
 
     def manualVideoCheck(self):
         return False
 
-    def _decode_publish_page(self, text):
-        match = re.search(r"Base64\.decode\(['\"]([^'\"]+)", text or "", re.I)
-        if not match:
-            return text or ""
-        try:
-            return base64.b64decode(match.group(1)).decode("utf-8", errors="replace")
-        except Exception:
-            return text or ""
+    def _headers(self, referer=None):
+        return {"User-Agent": self.UA, "Accept-Encoding": "gzip",
+                "Referer": referer or (self.host + "/")}
 
-    def _line_candidates(self, deadline=None):
-        candidates = [self.host, self.base_url]
-        try:
-            _left = 4.0 if deadline is None else max(0.5, min(4.0, deadline - time.time()))
-            response = requests.get(
-                self.site_url + "/", headers=self.headers,
-                timeout=_left, allow_redirects=True,
-            )
-            page = self._decode_publish_page(response.content.decode("utf-8", errors="replace"))
-            # 发布页直接下发的固定线路，当前主要是 line4Target。
-            for host in re.findall(r'line4Target\s*=\s*["\']([a-zA-Z0-9.-]+)', page, re.I):
-                if "." in host:
-                    candidates.insert(0, "https://" + host.strip("/"))
-            # 兼容发布页未来直接输出完整线路链接。
-            for host in re.findall(r'https?://([a-zA-Z0-9.-]+)', page, re.I):
-                if any(x in host for x in ("gtrazibvz.com", "cloudfront.net", "cvmmahzip.com", "wmwrtmwk.com")):
-                    candidates.insert(0, "https://" + host.strip("/"))
-        except Exception:
-            pass
-        # 已验证过的同站线路作为发布页异常时的快速兜底。
-        candidates.extend([
-            "https://adjust.gtrazibvz.com",
-            "https://burden.gtrazibvz.com",
-            "https://borrow.gtrazibvz.com",
-            "https://bite.gtrazibvz.com",
-        ])
-        result = []
-        for item in candidates:
-            item = str(item or "").strip().rstrip("/")
-            if item.startswith(("http://", "https://")) and item not in result:
-                result.append(item)
-        return result
+    def _http(self, url, timeout=8):
+        req = urllib.request.Request(url, headers=self._headers())
+        with urllib.request.urlopen(req, timeout=max(0.5, timeout), context=_SSL) as r:
+            raw = r.read()
+            if r.headers.get("Content-Encoding") == "gzip" or raw[:2] == b"\x1f\x8b":
+                try:
+                    raw = gzip.decompress(raw)
+                except Exception:
+                    pass
+            return r.status, raw
 
-    def _line_alive(self, host, deadline=None):
+    def _discover(self, deadline):
+        hosts = []
         try:
-            _left = 5.0 if deadline is None else max(0.5, min(5.0, deadline - time.time()))
-            response = requests.get(
-                host + "/", headers=self.headers,
-                timeout=_left, allow_redirects=True,
-            )
-            text = response.content.decode("utf-8", errors="replace")
-            ok = response.status_code == 200 and bool(
-                re.search(r'/archives/\d+/', text) and "post-card-title" in text
-            )
-            if ok:
-                self._home_cache = (host, text)  # 选线已抓首页,home 直接复用免二次请求
-            return ok
-        except Exception:
-            return False
+            _, raw = self._http(self.PUBLISH + "/", timeout=min(5, max(0.5, deadline - time.time())))
+            page = raw.decode("utf-8", "ignore")
+            m = re.search(r'href=["\'](https?://[^"\']+)["\']', page)
+            if m and "51awn15" not in m.group(1):
+                _, raw2 = self._http(m.group(1), timeout=min(5, max(0.5, deadline - time.time())))
+                page = raw2.decode("utf-8", "ignore")
+            for arr in re.findall(r'(?:lineAry|backupLine)\s*=.*?\[(.*?)\]', page, re.S):
+                for h in re.findall(r'["\']([a-zA-Z0-9.-]+\.[a-z]{2,})["\']', arr):
+                    hosts.append("https://" + h)
+            for h in re.findall(r'line4Target\s*=\s*["\']([a-zA-Z0-9.-]+)', page):
+                hosts.append("https://" + h)
+        except Exception as e:
+            self._diag = "发布页发现失败:" + type(e).__name__
+        return list(dict.fromkeys(hosts))
+
+    def _fetch(self, path, marker=("post-card-title", "/archives/")):
+        hit = Spider._html_cache.get(path)
+        if hit and time.time() - hit[0] < 90:
+            self.host = hit[1]
+            return hit[2]
+        deadline = time.time() + 9
+        if self._ext_host:
+            order = [self._ext_host]
+        else:
+            order = list(dict.fromkeys([Spider._win_host, self.host] + self.HOSTS))
+            order = [h for h in order if h]
+        html = self._race(order, path, marker, deadline)
+        if html is None and not self._ext_host and time.time() < deadline - 2:
+            extra = [h for h in self._discover(deadline) if h not in order]
+            if extra:
+                html = self._race(extra, path, marker, deadline)
+        if html is None:
+            self._diag = self._diag or "全部线路连不上/超时"
+        else:
+            Spider._html_cache[path] = (time.time(), self.host, html)
+            if len(Spider._html_cache) > 40:
+                Spider._html_cache.pop(next(iter(Spider._html_cache)))
+        return html
+
+    def _race(self, hosts, path, marker, deadline):
+        # 前4条线路并行竞速(胜者排第一),其余1.2秒没结果再加入;
+        # 旧版先串行试第一条,手机上那条慢就要干等到超时才竞速
+        results = {}
+        lock = threading.Lock()
+        done = threading.Event()
+
+        def work(host):
+            try:
+                status, raw = self._http(host + path, timeout=min(4, max(0.5, deadline - time.time())))
+                text = raw.decode("utf-8", "ignore")
+                if status == 200 and len(text) > 3000 and any(mk in text for mk in marker):
+                    with lock:
+                        if not results.get("html"):
+                            results["host"] = host
+                            results["html"] = text
+                    done.set()
+            except Exception as e:
+                with lock:
+                    results.setdefault("err", type(e).__name__)
+
+        def spawn(batch):
+            ts = []
+            for h in batch:
+                t = threading.Thread(target=work, args=(h,), daemon=True)
+                try:
+                    t.start()
+                except Exception:
+                    continue
+                if t.ident is not None:
+                    ts.append(t)
+            return ts
+
+        threads = spawn(hosts[:4])
+        if not threads:  # 线程起不来串行兜底
+            for h in hosts:
+                work(h)
+                if results.get("html"):
+                    break
+        else:
+            if len(hosts) > 4 and not done.wait(timeout=1.2):
+                threads += spawn(hosts[4:])
+            while time.time() < deadline and not done.is_set():
+                if not any(t.is_alive() for t in threads):
+                    break
+                done.wait(timeout=0.1)
+        if results.get("html"):
+            self.host = results["host"]
+            Spider._win_host = self.host
+            return results["html"]
+        if results.get("err"):
+            self._diag = "线路错误:" + results["err"]
+        return None
 
     def _diag_card(self, what="列表失败"):
         return [{"vod_id": "diag", "vod_name": "51暗网 诊断", "vod_pic": "",
-                 "vod_remarks": (what + " " + getattr(self, "_diag", ""))[:90]}]
+                 "vod_remarks": (what + " " + self._diag)[:90]}]
 
-    def _select_line(self, force=False, deadline=None):
-        """候选线路并行竞速,真实列表(/archives/+post-card-title)才算活;共用总时限。"""
-        if self._selecting_line or (self._line_checked and not force):
-            return self.host
-        deadline = deadline or (time.time() + 8)
-        self._selecting_line = True
-        try:
-            from concurrent.futures import ThreadPoolExecutor, as_completed
-            # 已知线路先竞速(不等发布页);全挂才读发布页找新线路再竞速
-            known = list(dict.fromkeys([self.host, self.base_url,
-                "https://adjust.gtrazibvz.com", "https://burden.gtrazibvz.com",
-                "https://borrow.gtrazibvz.com", "https://bite.gtrazibvz.com"]))
-            if self._line_alive(self.host, deadline):
-                self._line_checked = True
-                return self.host
-            known = [c for c in known if c != self.host]
-            cands = known
-            for rnd in range(2):
-                if rnd == 1:
-                    if time.time() > deadline - 1.5:
-                        break
-                    cands = [c for c in self._line_candidates(deadline) if c not in known]
-                    if not cands:
-                        break
-                ex = ThreadPoolExecutor(max_workers=min(8, len(cands) or 1))
-                try:
-                    futs = {ex.submit(self._line_alive, c, deadline): c for c in cands}
-                    for f in as_completed(futs, timeout=max(0.5, deadline - time.time())):
-                        if f.result():
-                            self.host = futs[f]
-                            self._line_checked = True
-                            return self.host
-                except Exception:
-                    pass
-                finally:
-                    ex.shutdown(wait=False, cancel_futures=True)
-            self._diag = "全部线路不可用/超时 " + ",".join(cands)
-            self._line_checked = True
-            return self.host
-        finally:
-            self._selecting_line = False
+    def _strip(self, text):
+        return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", unescape(str(text or "")))).strip()
 
-    def _get(self, url, headers=None):
-        # 选线+取页+换线重试共用 12s 总时限(原 8+6xN+15+15 叠乘)
-        deadline = time.time() + 12
-        h = headers or self.headers
-        original_host = self.host
-        try:
-            if not self._line_checked and not self._selecting_line:
-                self._select_line(deadline=min(deadline, time.time() + 7))
-                _hc = getattr(self, "_home_cache", None)
-                if _hc and _hc[0] == self.host and str(url).rstrip("/") == self.host.rstrip("/"):
-                    self._home_cache = None
-                    return _hc[1]
-                if str(url).startswith(original_host):
-                    url = self.host + str(url)[len(original_host):]
-                    original_host = self.host
-            resp = self.session.get(url, headers=h, timeout=max(0.5, deadline - time.time()), allow_redirects=True)
-            if resp.status_code != 200:
-                raise RuntimeError("HTTP %s" % resp.status_code)
-            raw = resp.content
-            # 尝试从 Content-Type 或 <meta charset> 检测编码
-            charset = "utf-8"
-            ct = resp.headers.get("Content-Type", "")
-            if "charset=" in ct:
-                charset = ct.split("charset=")[-1].split(";")[0].strip().lower()
-            elif b"charset=" in raw[:1024]:
-                m = re.search(rb"charset=[\"']?([a-zA-Z0-9-]+)", raw[:1024])
-                if m:
-                    charset = m.group(1).decode("ascii").lower()
-            return raw.decode(charset, errors="replace")
-        except Exception as e:
-            # 当前线路失效时重新选线，并使用相同路径重试一次。
-            try:
-                if not self._selecting_line and str(url).startswith(original_host) and time.time() < deadline - 1:
-                    path = str(url)[len(original_host):]
-                    self._line_checked = False
-                    self._select_line(force=True, deadline=min(deadline, time.time() + 6))
-                    if self.host != original_host and time.time() < deadline - 0.5:
-                        response = self.session.get(
-                            self.host + path, headers=h,
-                            timeout=max(0.5, deadline - time.time()), allow_redirects=True,
-                        )
-                        if response.status_code == 200:
-                            return response.content.decode("utf-8", errors="replace")
-            except Exception:
-                pass
-            print(f"请求失败: {e}")
-            return None
-
-    def _image_url(self, url):
+    def _pic(self, url):
         if not url:
             return ""
         real = urljoin(self.host + "/", unescape(str(url)).replace("\\/", "/"))
         try:
-            encoded = base64.urlsafe_b64encode(real.encode("utf-8")).decode("ascii")
-            return "%s&url=%s&type=img&f=cover.jpg" % (self.getProxyUrl(), encoded)
+            proxy = self.getProxyUrl()
         except Exception:
-            return real
+            proxy = ""
+        if proxy:
+            enc = base64.urlsafe_b64encode(real.encode("utf-8")).decode("ascii")
+            return "%s&url=%s&type=img&f=cover.jpg" % (proxy, enc)
+        return real
 
-    def _strip_html(self, text):
-        text = unescape(str(text or ""))
-        text = re.sub(r"<[^>]+>", " ", text)
-        return re.sub(r"\s+", " ", text).strip()
-
-    def _extract_articles(self, html):
-        """从列表页 HTML 提取文章卡片"""
-        result = []
+    def _articles(self, html):
+        out, seen = [], set()
         if not html:
-            return result
-        articles = re.findall(r"<article[^>]*>(.*?)</article>", html, re.DOTALL)
-        for art in articles:
-            # 标题
-            title_m = re.search(
-                r'<h2[^>]*class="[^"]*post-card-title[^"]*"[^>]*>(.*?)</h2>',
-                art,
-                re.DOTALL,
-            )
-            title = self._strip_html(title_m.group(1)) if title_m else ""
-            if not title:
+            return out
+        for art in re.findall(r"<article[^>]*>(.*?)</article>", html, re.S):
+            lm = re.search(r'href=["\'](?:https?://[^/]+)?(/archives/\d+/)["\']', art, re.I)
+            tm = re.search(r'<h2[^>]*class="[^"]*post-card-title[^"]*"[^>]*>(.*?)</h2>', art, re.S)
+            if not lm or not tm:
                 continue
-            # 链接
-            link_m = re.search(r'href=["\'](?:https?://[^/]+)?(/archives/\d+/)["\']', art, re.I)
-            link = link_m.group(1) if link_m else ""
-            if not link:
+            link, title = lm.group(1), self._strip(tm.group(1))
+            if not title or link in seen or any(b in title for b in self.BAD):
                 continue
-            # 图片：支持 src/data-src/JS 懒加载
-            pic_m = re.search(r'<img[^>]+(?:data-original|data-src|src)=["\']([^"\']+)', art, re.I)
-            if not pic_m:
-                pic_m = re.search(r"(?:loadBannerDirect|loadImage)\(['\"]([^'\"]+)", art, re.I)
-            pic = self._image_url(pic_m.group(1)) if pic_m else ""
-            # 日期
-            date_m = re.search(r"(\d{4}\s*年\s*\d{2}\s*月\s*\d{2}\s*日)", art)
-            date = date_m.group(1).replace(" ", "") if date_m else ""
-            # 分类标签
-            cats = re.findall(r"<span[^>]*>([^<]+)</span>", art)
-            cat_tag = ""
-            for c in cats:
-                c = c.strip()
-                if c and not c.startswith("•") and "年" not in c and "月" not in c:
-                    cat_tag = c
-                    break
+            seen.add(link)
+            pm = re.search(r"(?:loadBannerDirect|loadImage)\(['\"]([^'\"]+)", art) or \
+                re.search(r'<img[^>]+(?:data-original|data-src|src)=["\']([^"\']+)', art, re.I)
+            dm = re.search(r"(\d{4}\s*年\s*\d{2}\s*月\s*\d{2}\s*日)", art)
+            out.append({"vod_id": link, "vod_name": title,
+                        "vod_pic": self._pic(pm.group(1)) if pm else "",
+                        "vod_remarks": dm.group(1).replace(" ", "") if dm else ""})
+        return out
 
-            result.append(
-                {
-                    "vod_id": link,
-                    "vod_name": title,
-                    "vod_pic": pic,
-                    "vod_remarks": date or cat_tag or "",
-                }
-            )
-        return result
-
-    def _parse_pagecount(self, html):
-        """从分页导航提取总页数"""
+    def _pagecount(self, html):
         if not html:
             return 1
-        m = re.search(r'class=["\'][^"\']*page-current[^"\']*["\'][^>]*>\s*(\d+)\s*/\s*(\d+)', html, re.I)
-        if not m:
-            m = re.search(r'<span[^>]+class=["\'][^"\']*page-current[^"\']*["\'][^>]*>\s*(\d+)\s*/\s*(\d+)', html, re.I)
+        m = re.search(r'page-current[^>]*>\s*\d+\s*/\s*(\d+)', html)
         if m:
-            try:
-                return int(m.group(2))
-            except:
-                pass
-        # fallback: 找最后一页链接
+            return max(1, int(m.group(1)))
         pages = re.findall(r'href="[^"]*page/(\d+)[^"]*"', html)
-        if pages:
-            return max(int(p) for p in pages)
-        return 1
+        return max([int(p) for p in pages], default=1)
 
-    def _extract_video_urls(self, html):
-        """兼容新版 data-config JSON 与旧版 Base64 DPlayer 变量。"""
-        urls = []
+    def _videos(self, html):
+        urls, seen = [], set()
         if not html:
             return urls
-        seen = set()
-
-        # 新版：每个 data-config 对应网页中的一个播放器，只取一条主播放地址。
-        configs = re.findall(r'data-config\s*=\s*(["\'])(.*?)\1', html, re.I | re.S)
-        for _, raw in configs:
+        for _, raw in re.findall(r'data-config\s*=\s*(["\'])(.*?)\1', html, re.I | re.S):
             try:
-                config = json.loads(unescape(raw))
-                video = config.get("video") or {}
-                url = video.get("url")
+                cfg = json.loads(unescape(raw))
+                url = str((cfg.get("video") or {}).get("url") or "")
                 if not url:
-                    h265 = config.get("video_h265")
+                    h265 = cfg.get("video_h265")
                     if isinstance(h265, dict):
-                        url = h265.get("url")
+                        url = str(h265.get("url") or "")
                     elif isinstance(h265, list):
-                        url = next((x.get("url") for x in h265 if isinstance(x, dict) and x.get("url")), "")
-                url = str(url or "").replace("\\/", "/").replace("\\u0068", "h")
+                        url = next((str(x.get("url")) for x in h265 if isinstance(x, dict) and x.get("url")), "")
+                url = unescape(url).replace("\\/", "/")
                 if url.startswith("http") and url not in seen:
                     seen.add(url)
                     urls.append(url)
             except Exception:
                 pass
-
-        # 只有新版播放器完全未解析到时，才扫描全页媒体地址，避免把 H265 备用流算成额外视频。
         if not urls:
-            decoded = unescape(html).replace("\\/", "/").replace("\\u0068", "h")
+            decoded = unescape(html).replace("\\/", "/")
             for url in re.findall(r'["\']url["\']\s*:\s*["\']([^"\']+\.(?:m3u8|mp4)[^"\']*)', decoded, re.I):
-                if url.startswith("http") and url not in seen:
-                    seen.add(url)
-                    urls.append(url)
-
-        # 旧版 Base64 仅作为新版结构不存在时的兼容兜底。
-        if not urls:
-            for _, value in re.findall(r"var\s+dp_video_url(_\d+)?\s*=\s*['\"]([^'\"]+)['\"]", html):
-                try:
-                    url = base64.b64decode(value).decode("utf-8")
-                except Exception:
-                    continue
-                if url.startswith("//"):
-                    url = "https:" + url
                 if url.startswith("http") and url not in seen:
                     seen.add(url)
                     urls.append(url)
         return urls
 
-    # ── 五接口 ──────────────────────────────────────────
-
     def homeContent(self, filter=False):
-        classes = [
-            {"type_name": name, "type_id": slug}
-            for name, slug in zip(self.class_name, self.class_url)
-        ]
-        videos = []
-        try:
-            videos = self._extract_articles(self._get(self.host + "/"))
-        except Exception:
-            pass
-        return {"class": classes, "filters": {}, "list": videos or self._diag_card("首页失败")}
+        classes = [{"type_id": s, "type_name": n} for s, n in self.CLASSES]
+        videos = self._articles(self._fetch("/"))
+        return {"class": classes, "filters": {}, "list": videos[:24] or self._diag_card("首页失败")}
 
     def homeVideoContent(self):
-        try:
-            html = self._get(self.host + "/")
-            return {"list": self._extract_articles(html)}
-        except Exception as e:
-            print(f"首页推荐失败: {e}")
-            return {"list": []}
+        return {"list": self._articles(self._fetch("/"))[:24]}
 
     def categoryContent(self, tid, pg, filter=False, extend=None):
-        pg = int(pg) if pg else 1
-        slug = self.class_url[int(tid)] if str(tid).isdigit() and int(tid) < len(self.class_url) else str(tid)
-        result = {"list": [], "page": pg, "pagecount": 1, "limit": self.page_size, "total": 0}
-        try:
-            if pg == 1:
-                url = f"{self.host}/category/{slug}/"
-            else:
-                url = f"{self.host}/category/{slug}/{pg}/"
-            html = self._get(url)
-            result["list"] = self._extract_articles(html)
-            if not result["list"] and pg == 1:
-                result["list"] = self._diag_card("列表失败/解析空")
-            result["pagecount"] = self._parse_pagecount(html)
-            result["total"] = result["pagecount"] * self.page_size
-        except Exception as e:
-            self._diag = str(e)[:80]
-            if pg == 1:
-                result["list"] = self._diag_card()
-        return result
+        pg = int(pg) if str(pg).isdigit() else 1
+        slug = str(tid)
+        if slug not in [s for s, _ in self.CLASSES]:
+            slug = self.CLASSES[0][0]
+        path = "/category/%s/" % slug if pg == 1 else "/category/%s/%d/" % (slug, pg)
+        html = self._fetch(path)
+        lst = self._articles(html)
+        pc = self._pagecount(html)
+        if not lst and pg == 1:
+            lst = self._diag_card("列表失败/解析空")
+        return {"list": lst, "page": pg, "pagecount": pc, "limit": 20, "total": pc * 20}
 
     def detailContent(self, ids):
-        result = []
-        try:
-            vod_id = ids if isinstance(ids, str) else (ids[0] if ids else "")
-            if not vod_id:
-                return result
-            if not vod_id.startswith("http"):
-                url = self.host + vod_id
-            else:
-                url = vod_id
-            html = self._get(url)
-            if not html:
-                return {"list": [{"vod_id": vod_id, "vod_name": "51暗网 诊断", "vod_pic": "",
-                                  "vod_content": getattr(self, "_diag", ""), "vod_play_from": "诊断",
-                                  "vod_play_url": "提示$diag"}]}
-
-            # 标题
-            title_m = re.search(r"<h1[^>]*class=\"[^\"]*post-title[^\"]*\"[^>]*>(.*?)</h1>", html, re.DOTALL)
-            title = self._strip_html(title_m.group(1)) if title_m else ""
-
-            # 图片
-            pic_m = re.search(r"<meta\s+property=\"og:image\"\s+content=\"([^\"]+)\"", html)
-            pic = self._image_url(pic_m.group(1)) if pic_m else ""
-
-            # 日期
-            date_m = re.search(r"<li[^>]*>\s*(\d{4}\s*年\s*\d{2}\s*月\s*\d{2}\s*日)", html)
-            date = date_m.group(1).replace(" ", "") if date_m else ""
-
-            # 分类
-            cat_m = re.findall(r'<a[^>]+href="/category/[^"]+"[^>]*>([^<]+)</a>', html)
-            cat = cat_m[0] if cat_m else ""
-
-            # 描述
-            desc_m = re.search(r'<meta\s+name="description"\s+content="([^"]+)"', html)
-            desc = desc_m.group(1)[:200] if desc_m else ""
-
-            # 视频
-            video_urls = self._extract_video_urls(html)
-
-            vod = {
-                "vod_id": vod_id,
-                "vod_name": title,
-                "vod_pic": pic,
-                "vod_year": date[:4] if len(date) >= 4 else "",
-                "vod_area": "",
-                "vod_actor": "",
-                "vod_director": "",
-                "vod_type": cat,
-                "vod_remarks": date,
-                "vod_content": desc,
-            }
-
-            if video_urls:
-                lines = []
-                for i, vurl in enumerate(video_urls):
-                    lines.append(f"视频{i+1}${vurl}")
-                vod["vod_play_from"] = "51暗网"
-                vod["vod_play_url"] = "#".join(lines)
-            else:
-                vod["vod_play_from"] = "51暗网"
-                vod["vod_play_url"] = ""
-
-            return {"list": [vod]}
-        except Exception as e:
-            print(f"详情失败: {e}")
-        return {"list": []}
+        vod_id = ids if isinstance(ids, str) else (ids[0] if ids else "")
+        if not vod_id or vod_id == "diag":
+            return {"list": [{"vod_id": vod_id or "diag", "vod_name": "51暗网 诊断", "vod_pic": "",
+                              "vod_content": self._diag or "诊断卡", "vod_play_from": "51暗网专线",
+                              "vod_play_url": "提示$diag"}]}
+        path = vod_id if vod_id.startswith("/") else re.sub(r"^https?://[^/]+", "", vod_id)
+        html = self._fetch(path, marker=("post-title", "data-config", "/archives/"))
+        if not html:
+            return {"list": [{"vod_id": vod_id, "vod_name": "51暗网 诊断", "vod_pic": "",
+                              "vod_content": self._diag, "vod_play_from": "51暗网专线",
+                              "vod_play_url": "提示$diag"}]}
+        tm = re.search(r'<h1[^>]*class="[^"]*post-title[^"]*"[^>]*>(.*?)</h1>', html, re.S)
+        title = self._strip(tm.group(1)) if tm else "51暗网"
+        pm = re.search(r"(?:loadBannerDirect|loadImage)\(['\"]([^'\"]+)", html)
+        if not pm:
+            og = re.search(r'og:image"\s+content="([^"]+)"', html)
+            pm = og if og and "social-default" not in og.group(1) else None
+        dm = re.search(r"(\d{4}\s*年\s*\d{2}\s*月\s*\d{2}\s*日)", html)
+        date = dm.group(1).replace(" ", "") if dm else ""
+        cats = re.findall(r'<a[^>]+href="/category/[^"]+"[^>]*>([^<]+)</a>', html)
+        desc = re.search(r'<meta\s+name="description"\s+content="([^"]+)"', html)
+        vids = self._videos(html)
+        play = "#".join("第%d集$%s" % (i + 1, u) for i, u in enumerate(vids)) or "暂无视频$diag"
+        return {"list": [{"vod_id": vod_id, "vod_name": title,
+                          "vod_pic": self._pic(pm.group(1)) if pm else "",
+                          "vod_year": date[:4], "vod_area": "", "vod_actor": "",
+                          "vod_director": "", "vod_type": cats[0] if cats else "",
+                          "vod_remarks": date,
+                          "vod_content": unescape(desc.group(1))[:300] if desc else "",
+                          "vod_play_from": "51暗网专线", "vod_play_url": play}]}
 
     def searchContent(self, key, pg, filter=False):
-        pg = int(pg) if pg else 1
-        result = {"list": [], "page": pg, "pagecount": 1, "limit": self.page_size, "total": 0}
-        if not key:
-            return result
-        try:
-            if pg == 1:
-                url = f"{self.host}/search/{quote(str(key), safe='')}/"
-            else:
-                url = f"{self.host}/search/{quote(str(key), safe='')}/{pg}/"
-            html = self._get(url)
-            result["list"] = self._extract_articles(html)
-            if not result["list"] and pg == 1:
-                result["list"] = self._diag_card("搜索无结果/失败")
-            result["pagecount"] = self._parse_pagecount(html)
-            result["total"] = result["pagecount"] * self.page_size
-        except Exception as e:
-            self._diag = str(e)[:80]
-            if pg == 1:
-                result["list"] = self._diag_card("搜索失败")
-        return result
+        pg = int(pg) if str(pg).isdigit() else 1
+        if not key or any(b in str(key) for b in self.BAD):
+            return {"list": [], "page": pg, "pagecount": 1, "limit": 20, "total": 0}
+        kw = quote(str(key), safe="")
+        path = "/search/%s/" % kw if pg == 1 else "/search/%s/%d/" % (kw, pg)
+        html = self._fetch(path)
+        lst = self._articles(html)
+        pc = self._pagecount(html)
+        if not lst and pg == 1:
+            lst = self._diag_card("搜索无结果/失败")
+        return {"list": lst, "page": pg, "pagecount": pc, "limit": 20, "total": pc * 20}
 
-    def _decrypt_image(self, data):
+    def _decrypt_img(self, data):
         if not data or data.startswith((b"\xff\xd8", b"\x89PNG", b"GIF8", b"RIFF")):
             return data
-        keys = (
-            (b"f5d965df75336270", b"97b60394abc2fbe1"),
-            (b"75336270f5d965df", b"abc2fbe197b60394"),
-        )
-        for key, iv in keys:
+        for k, v in ((b"f5d965df75336270", b"97b60394abc2fbe1"),
+                     (b"75336270f5d965df", b"abc2fbe197b60394")):
+            if HAS_CRYPTO:
+                for mode, args in ((AES.MODE_CBC, (v,)), (AES.MODE_ECB, ())):
+                    try:
+                        dec = unpad(AES.new(k, mode, *args).decrypt(data), 16)
+                        if dec.startswith((b"\xff\xd8", b"\x89PNG", b"GIF8", b"RIFF")):
+                            return dec
+                    except Exception:
+                        pass
             try:
-                decoded = unpad(AES.new(key, AES.MODE_CBC, iv).decrypt(data), 16)
-                if decoded.startswith((b"\xff\xd8", b"\x89PNG", b"GIF8", b"RIFF")):
-                    return decoded
-            except Exception:
-                pass
-            try:
-                decoded = unpad(AES.new(key, AES.MODE_ECB).decrypt(data), 16)
-                if decoded.startswith((b"\xff\xd8", b"\x89PNG", b"GIF8", b"RIFF")):
-                    return decoded
+                dec = _py_aes_cbc_decrypt(k, v, data)
+                if dec and dec.startswith((b"\xff\xd8", b"\x89PNG", b"GIF8", b"RIFF")):
+                    return dec
             except Exception:
                 pass
         return data
-
-    def _image_mime(self, data, url=""):
-        if data.startswith(b"\xff\xd8"):
-            return "image/jpeg"
-        if data.startswith(b"\x89PNG"):
-            return "image/png"
-        if data.startswith(b"GIF8"):
-            return "image/gif"
-        if data.startswith(b"RIFF"):
-            return "image/webp"
-        clean_url = str(url).lower().split("?", 1)[0]
-        return "image/png" if clean_url.endswith(".png") else "image/jpeg"
 
     def localProxy(self, param):
         try:
             if str(param.get("type") or "") != "img":
                 return [404, "text/plain", b""]
-            encoded = str(param.get("url") or "")
-            if not encoded:
-                return [404, "text/plain", b""]
+            enc = str(param.get("url") or "")
             try:
-                url = base64.urlsafe_b64decode(encoded.encode("ascii")).decode("utf-8")
+                url = base64.urlsafe_b64decode(enc.encode("ascii")).decode("utf-8")
             except Exception:
-                url = encoded
-            headers = dict(self.headers)
-            headers["Referer"] = self.host + "/"
-            response = self.session.get(url, headers=headers, timeout=10, allow_redirects=True)
-            if response.status_code != 200:
-                return [response.status_code, "text/plain", b""]
-            content = self._decrypt_image(response.content)
-            content_type = self._image_mime(content, url)
-            return [200, content_type, content]
+                url = enc
+            if not url.startswith(("http://", "https://")):
+                return [404, "text/plain", b""]
+            hit = Spider._img_cache.get(url)
+            if hit:
+                return [200, hit[0], hit[1]]
+            status, raw = self._http(url, timeout=8)
+            if status != 200:
+                return [status, "text/plain", b""]
+            content = self._decrypt_img(raw)
+            mime = "image/png" if content.startswith(b"\x89PNG") else \
+                "image/webp" if content.startswith(b"RIFF") else "image/jpeg"
+            # 原图1300px/50KB,缩到400px约11KB,列表渲染快得多;没PIL就原样
+            try:
+                from PIL import Image
+                import io
+                im = Image.open(io.BytesIO(content)).convert("RGB")
+                if im.width > 400:
+                    im.thumbnail((400, 400))
+                    buf = io.BytesIO()
+                    im.save(buf, "JPEG", quality=70)
+                    content, mime = buf.getvalue(), "image/jpeg"
+            except Exception:
+                pass
+            if len(Spider._img_cache) > 80:
+                Spider._img_cache.clear()
+            Spider._img_cache[url] = (mime, content)
+            return [200, mime, content]
         except Exception:
             return [404, "text/plain", b""]
 
+    def proxy(self, param):
+        return self.localProxy(param)
+
     def playerContent(self, flag, id, vipFlags=None):
-        try:
-            # 直接媒体 URL
-            if ".m3u8" in id or ".mp4" in id:
-                return {
-                    "parse": 0,
-                    "url": id,
-                    "header": {
-                        "User-Agent": self.headers["User-Agent"],
-                        "Referer": self.host + "/",
-                    },
-                }
-            # 详情页 URL — 二次提取
-            if id.startswith("http") or id.startswith("/"):
-                if not id.startswith("http"):
-                    url = self.host + id
-                else:
-                    url = id
-                html = self._get(url)
-                if html:
-                    video_urls = self._extract_video_urls(html)
-                    if video_urls:
-                        return {
-                            "parse": 0,
-                            "url": video_urls[0],
-                            "header": {
-                        "User-Agent": self.headers["User-Agent"],
-                        "Referer": self.host + "/",
-                    },
-                        }
-            return {"parse": 1, "url": id, "header": {}}
-        except Exception as e:
-            print(f"播放失败: {e}")
-            return {"parse": 1, "url": id, "header": {}}
+        url = unescape(str(id or ""))
+        if url == "diag" or not url:
+            return {"parse": 0, "url": "", "header": {}, "msg": "暂无播放地址 " + self._diag}
+        if ".m3u8" in url or ".mp4" in url:
+            return {"parse": 0, "url": url,
+                    "header": {"User-Agent": self.UA, "Referer": self.host + "/"}}
+        path = url if url.startswith("/") else re.sub(r"^https?://[^/]+", "", url)
+        vids = self._videos(self._fetch(path, marker=("data-config", "post-title")))
+        if vids:
+            return {"parse": 0, "url": vids[0],
+                    "header": {"User-Agent": self.UA, "Referer": self.host + "/"}}
+        return {"parse": 1, "url": self.host + path,
+                "header": {"User-Agent": self.UA, "Referer": self.host + "/"}}
