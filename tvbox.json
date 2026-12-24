@@ -307,10 +307,10 @@
       "filterable": 1
     },
     {
-      "key": "juhe20261224g",
+      "key": "juhe20261224h",
       "name": "[直播] 聚合直播",
       "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/聚合直播.py?v=20261224g",
+      "api": "https://gh-proxy.org/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/聚合直播.py?v=20261224h",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 1
