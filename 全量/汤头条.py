@@ -1,0 +1,441 @@
+#!/usr/bin/python
+# -*- coding: utf-8 -*-
+"""
+汤头条 (tangttiao.cc) TVBox py源 v20261224
+来源: 插件JS 汤头条.js (m.tangttiao.cc, 混淆) 逆向协议移植,
+另参考海阔流苏模板 csdown.js (旧 api host dpi4.tbrapi.org /pwa.php,
+与现站 HTML 结构不同, 本源按插件现行协议走 HTML 抠取)。
+2026-12-24 VM实测: m/www 子域 301 跳主域 tangttiao.cc, 首页 200
+90KB, 分类 cate4..cate156 共144个 (已排除未成年相关分类后静态硬编码),
+列表 li.stui-vodlist__item 每页20条 (含广告卡, 无 /video/ 链接跳过),
+/page/{pg}/ 最新翻页, /category/{cate}/{pg}/ 分类翻页 (wr-page 总页数),
+/search/{kw}/{pg}/ 搜索, /video/{19位id}/ 详情 (span.title/og:image/
+span.people 观看数//tag/ 标签), 播放 data-url 相对路径 +
+data-cdnline 域名拼 https m3u8 (Range探活 #EXTM3U 真列表, AES-128
+切片走 cloudfront), 封面 data-original 直链 JPEG 不内嵌不代理。
+约束: init零网络, 构造预初始化不调init不崩, home静态分类+list,
+13秒总时限多域名挨个试, 播放 header dict 带 Referer+UA,
+线路名汤头条专线, 未成年词过滤分类/标题/搜索, 空结果诊断卡。
+域名轮换 ext 传 {"host":"https://新域名"}; 无发布页可自动发现。
+移动关VPN直连待手机验 (VM走代理, 验不出移动拦不拦)。
+"""
+import sys, re, json, ssl, gzip, time, html
+from urllib.parse import quote, unquote, urljoin
+import urllib.request, urllib.error
+sys.path.append('..')
+try:
+    _SSL = ssl.create_default_context(); _SSL.check_hostname = False; _SSL.verify_mode = ssl.CERT_NONE
+except Exception:
+    _SSL = None
+try:
+    from base.spider import Spider as _Base
+except Exception:
+    class _Base: pass
+
+UA = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
+BASES = ['https://tangttiao.cc', 'https://m.tangttiao.cc', 'https://www.tangttiao.cc']
+CDN_FALLBACK = 'https://fgds54gg.sxtmo.com'
+BAN = ['萝莉', '未成年', '学生', '校园', '校服', '校花', '少女', '嫩妹',
+       '幼女', '儿童', '小学生', '初中', '高中', 'jk', 'loli', 'underage', 'teen']
+SIZE = 20
+CATS = [('latest', '最新'),
+        ('cate4', 'Yui的纯欲日记'),
+        ('cate5', '台湾甜妹-爹咪'),
+        ('cate6', '饼干姐姐'),
+        ('cate7', 'Elise兔兔'),
+        ('cate8', 'Ruthlee'),
+        ('cate9', '粉色情人'),
+        ('cate10', 'Nicolove'),
+        ('cate11', '玩偶姐姐'),
+        ('cate13', '柚子猫'),
+        ('cate14', '辛尤里'),
+        ('cate15', 'YourPorn国外网黄'),
+        ('cate16', '台湾Kitty'),
+        ('cate18', '妲己精选'),
+        ('cate19', '绿帽淫妻'),
+        ('cate20', '纯爱乱伦'),
+        ('cate21', '母狗调教'),
+        ('cate22', '探花大神'),
+        ('cate23', '极品主播'),
+        ('cate25', '强奸/迷奸'),
+        ('cate26', '明星淫梦'),
+        ('cate27', 'ASMR'),
+        ('cate28', '美腿丝足'),
+        ('cate29', '经典三级'),
+        ('cate34', '粉红鲍鱼'),
+        ('cate37', '母狗调教'),
+        ('cate39', '福利姬'),
+        ('cate41', 'Xfree影视'),
+        ('cate42', '麻豆传媒'),
+        ('cate43', '糖心vlog'),
+        ('cate44', '爆款收藏-JVID'),
+        ('cate45', '果冻传媒'),
+        ('cate46', '蜜桃传媒'),
+        ('cate47', '91制片厂'),
+        ('cate48', '星空无限'),
+        ('cate49', '皇家华人'),
+        ('cate50', '快播'),
+        ('cate51', '天美传媒'),
+        ('cate52', '爱豆传媒'),
+        ('cate53', '扣扣传媒'),
+        ('cate55', '三上悠亞'),
+        ('cate56', '河北彩花'),
+        ('cate57', '渚光希'),
+        ('cate58', '三尾芽久'),
+        ('cate59', '三喜本希'),
+        ('cate60', '三咲恭子'),
+        ('cate61', '三原穂香'),
+        ('cate62', '松下光'),
+        ('cate63', '松雪佳苗'),
+        ('cate64', '松雪乃'),
+        ('cate65', '松永佐奈'),
+        ('cate66', '柊木奈奈'),
+        ('cate67', '竹內夏希'),
+        ('cate68', '竹内真琴'),
+        ('cate69', '素人'),
+        ('cate70', '天使萌'),
+        ('cate71', '中条花音'),
+        ('cate72', '竹內有紀'),
+        ('cate73', '真田美樹'),
+        ('cate74', '槇原愛菜'),
+        ('cate75', '凪沙雪乃'),
+        ('cate76', '中森玲子'),
+        ('cate77', '櫻木郁'),
+        ('cate78', '中山香苗'),
+        ('cate79', '希島愛里'),
+        ('cate80', '深田咏美'),
+        ('cate81', '明里紬'),
+        ('cate82', '小宵虎南'),
+        ('cate83', '神宮寺奈緒'),
+        ('cate84', '桃乃木香奈'),
+        ('cate85', '篠田優'),
+        ('cate86', '櫻空桃'),
+        ('cate87', '桥本有菜'),
+        ('cate88', '小倉由菜'),
+        ('cate89', '相澤南'),
+        ('cate90', '楓可憐'),
+        ('cate91', '安齋拉拉'),
+        ('cate92', '吉高寧寧'),
+        ('cate93', '水卜櫻'),
+        ('cate94', '松本一香'),
+        ('cate95', '波多野结衣'),
+        ('cate96', '美谷朱里'),
+        ('cate97', '高橋聖子'),
+        ('cate98', 'JULIA'),
+        ('cate99', '楪可憐'),
+        ('cate100', '小早川怜子'),
+        ('cate101', '小花暖'),
+        ('cate102', '松下紗榮子'),
+        ('cate103', '水野朝陽'),
+        ('cate104', '石川澪'),
+        ('cate105', '山手梨愛'),
+        ('cate106', '東條夏'),
+        ('cate107', '大槻響'),
+        ('cate108', '濱崎真緒'),
+        ('cate109', '北條麻妃'),
+        ('cate110', '白桃花'),
+        ('cate111', '大桥未久'),
+        ('cate112', '北野未奈'),
+        ('cate113', '天海翼'),
+        ('cate114', '君島美緒'),
+        ('cate115', '明日花綺羅'),
+        ('cate116', '佐佐木明希'),
+        ('cate117', 'AV精选'),
+        ('cate118', '三浦步美'),
+        ('cate119', 'AIKA'),
+        ('cate120', '白石茉莉奈'),
+        ('cate121', '小川阿佐美'),
+        ('cate122', '澤村麗子'),
+        ('cate123', '本田岬'),
+        ('cate124', '鈴村愛里'),
+        ('cate126', 'Team Skeet'),
+        ('cate127', '欧美精选'),
+        ('cate128', 'VIXEN'),
+        ('cate129', 'Fake Taxi'),
+        ('cate130', 'Public Agent'),
+        ('cate131', '妈妈的爱'),
+        ('cate132', '禁忌乐园'),
+        ('cate133', '姐姐爱我'),
+        ('cate134', 'Reality Kings'),
+        ('cate135', '熟女淫窟'),
+        ('cate136', '性福家庭'),
+        ('cate137', '邪恶天使'),
+        ('cate138', '顽皮姐姐'),
+        ('cate139', '黑人巨屌'),
+        ('cate141', '近亲乱伦'),
+        ('cate144', '淫女'),
+        ('cate145', '3D'),
+        ('cate147', '人妻斩'),
+        ('cate148', 'PONDO'),
+        ('cate149', 'HEYZO'),
+        ('cate150', 'FC2'),
+        ('cate151', '一本道'),
+        ('cate153', '刺激偷拍'),
+        ('cate154', '纯爱百合'),
+        ('cate155', '捷克木屋'),
+        ('cate156', '伪娘人妖')]
+_CAT_IDS = set(k for k, _ in CATS)
+
+
+class Spider(_Base):
+    def __init__(self):
+        self._base = ''; self._err = ''
+    def getName(self): return '汤头条'
+    def init(self, extend=''):
+        self._base = getattr(self, '_base', ''); self._err = ''
+        try:
+            if extend:
+                e = json.loads(extend) if isinstance(extend, str) else extend
+                if isinstance(e, dict) and e.get('host'):
+                    self._base = str(e['host']).rstrip('/')
+        except Exception: pass
+        return {}
+    def destroy(self): return {}
+    # ---- net ----
+    def _raw(self, url, deadline, referer=''):
+        left = deadline - time.time()
+        if left <= 0.5: raise TimeoutError('timeout')
+        hdr = {'User-Agent': UA,
+               'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+               'Accept-Language': 'zh-CN,zh;q=0.9', 'Accept-Encoding': 'gzip'}
+        if referer: hdr['Referer'] = referer
+        req = urllib.request.Request(url, headers=hdr, method='GET')
+        with urllib.request.urlopen(req, timeout=min(4, left), context=_SSL) as r:
+            # 分块读: 整读遇 IncompleteRead 会丢已到数据, 分块能保住截断前缀
+            chunks = []
+            while True:
+                try:
+                    c = r.read(8192)
+                except Exception:
+                    break
+                if not c: break
+                chunks.append(c)
+            raw = b''.join(chunks)
+            if not raw: raise RuntimeError('empty response')
+            if r.headers.get('Content-Encoding') == 'gzip':
+                try: raw = gzip.decompress(raw)
+                except Exception:
+                    # gzip 截断时尽量解出已到部分
+                    try:
+                        import zlib
+                        raw = zlib.decompressobj(31).decompress(raw)
+                    except Exception: pass
+            return raw.decode('utf-8', 'ignore'), r.geturl()
+    def _fetch(self, path, deadline=None):
+        """多域名挨个试, 共享总时限; 返回 (html, 实际base)。"""
+        deadline = deadline or (time.time() + 13)
+        bases = ([self._base] if self._base else []) + [b for b in BASES if b != self._base]
+        last = None; partial = None; trunc = 0
+        for base in bases:
+            for _try in range(3):  # 截断页同域名重试再换域名
+                if time.time() > deadline - 0.5: break
+                try:
+                    txt, final = self._raw(base + path, deadline, base + '/')
+                    if not txt or len(txt) < 500:
+                        last = 'empty/short page'; continue
+                    if len(txt) <= 8000 and re.search(
+                            r'just a moment|cf_chl_opt|challenge-platform|attention required',
+                            txt[:6000], re.I):
+                        last = 'cloudflare challenge'; break
+                    m = re.match(r'(https?://[^/]+)', final or '')
+                    real = m.group(1) if m else base
+                    if '</html>' not in txt[-3000:]:
+                        # 正文(卡片至~74KB/详情播放信息至~66KB)已到、只缺尾部广告脚本时直接用
+                        if len(txt) >= 75000 and ('stui-vodlist__item' in txt or 'data-url=' in txt):
+                            self._base = real
+                            return txt, self._base
+                        last = 'truncated page %d bytes' % len(txt)
+                        trunc += 1
+                        if partial is None or len(txt) > len(partial[0]):
+                            partial = (txt, real)
+                        if trunc >= 3 and len(partial[0]) >= 70000 and (
+                                'stui-vodlist__item' in partial[0]
+                                or 'data-url=' in partial[0]):
+                            self._base = partial[1]
+                            return partial
+                        continue
+                    self._base = real
+                    return txt, self._base
+                except Exception as e:
+                    last = e
+        if partial and len(partial[0]) >= 40000 and (
+                'stui-vodlist__item' in partial[0] or 'data-url=' in partial[0]):
+            self._base = partial[1]
+            return partial
+        raise RuntimeError('汤头条线路暂不可用: %s' % last)
+    # ---- helpers ----
+    def _banned(self, s):
+        s = (s or '').lower()
+        return any(b in s for b in BAN)
+    def _diag(self, msg):
+        return [{'vod_id': 'diag', 'vod_name': '⚠ ' + msg, 'vod_pic': '',
+                 'vod_remarks': '诊断', 'vod_content': msg}]
+    def _cards(self, page, base):
+        items, seen, raw = [], set(), 0
+        starts = [m.start() for m in re.finditer(r'<li class="stui-vodlist__item', page)]
+        for idx, st in enumerate(starts):
+            end = starts[idx + 1] if idx + 1 < len(starts) else st + 8000
+            seg = page[st:end]
+            m = re.search(r'href="/video/(\d+)/"', seg)
+            if not m: continue  # 广告卡
+            vid = m.group(1); raw += 1
+            if vid in seen: continue
+            seen.add(vid)
+            title = ''
+            mt = re.search(r'title="([^"]+)"', seg)
+            if mt: title = html.unescape(mt.group(1))
+            if not title:
+                mt = re.search(r'stui-vodlist__title[^>]*>\s*<a[^>]*>([^<]+)<', seg)
+                if mt: title = html.unescape(mt.group(1))
+            title = re.sub(r'\s+', ' ', title).strip()
+            if not title or self._banned(title): continue
+            pic = ''
+            mp = re.search(r'data-original="([^"]+)"', seg)
+            if mp and 'loading.jpg' not in mp.group(1): pic = mp.group(1).strip()
+            if not pic:
+                mp = re.search(r'<img[^>]*src="(https?://[^"]+)"', seg)
+                if mp and 'loading.jpg' not in mp.group(1): pic = mp.group(1).strip()
+            if pic: pic = urljoin(base + '/', html.unescape(pic))
+            remark = ''
+            mv = re.search(r'<strong>([^<]*观看[^<]*)</strong>', seg)
+            if mv: remark = re.sub(r'\s+', ' ', mv.group(1)).strip()
+            items.append({'vod_id': vid, 'vod_name': title, 'vod_pic': pic,
+                          'vod_remarks': remark, 'vod_content': ''})
+        return items, raw
+    def _max_page(self, page):
+        m = re.search(r'id="wr-page"[^>]*>([\s\S]*?)</div>', page)
+        if not m: return 0
+        mx = 0
+        for a, b in re.findall(r'/(\d+)/"[^>]*>(?:\.\.\.)?(\d+)<', m.group(1)):
+            mx = max(mx, int(b))
+        return mx
+    def _list(self, path, pg):
+        try:
+            page, base = self._fetch(path, time.time() + 13)
+        except Exception as e:
+            self._err = str(e)
+            return self._diag(str(e)), 1
+        items, raw = self._cards(page, base)
+        if not items:
+            if pg > 1: return [], pg
+            return self._diag('汤头条本页无内容'), 1
+        mx = self._max_page(page)
+        pages = mx if mx else (999 if raw >= SIZE else pg)
+        return items, max(pages, pg)
+    def _cat_path(self, tid, pg):
+        if tid == 'latest' or not tid:
+            return '/' if pg <= 1 else '/page/%d/' % pg
+        return '/category/%s/' % tid if pg <= 1 else '/category/%s/%d/' % (tid, pg)
+    # ---- TVBox ----
+    def homeContent(self, filter=False):
+        classes = [{'type_id': k, 'type_name': n} for k, n in CATS]
+        lst, _ = self._list('/', 1)
+        return {'class': classes, 'list': lst}
+    def homeVideoContent(self):
+        lst, _ = self._list('/', 1)
+        return {'list': lst}
+    def categoryContent(self, tid, pg, filter, extend):
+        pg = int(pg or 1)
+        tid = str(tid or 'latest')
+        if tid != 'latest' and tid not in _CAT_IDS:
+            lst = self._diag('汤头条无此分类: %s' % tid) if pg <= 1 else []
+            return {'list': lst, 'page': pg, 'pagecount': pg, 'limit': SIZE, 'total': 0}
+        lst, pages = self._list(self._cat_path(tid, pg), pg)
+        return {'list': lst, 'page': pg, 'pagecount': pages,
+                'limit': SIZE, 'total': pages * SIZE}
+    def searchContent(self, key, quick, pg='1'):
+        pg = int(pg or 1)
+        key = re.sub(r'\s+', ' ', str(key or '')).strip()
+        if not key or self._banned(key):
+            return {'list': [], 'page': pg, 'pagecount': 1, 'limit': SIZE, 'total': 0}
+        path = '/search/%s/' % quote(key, safe='')
+        if pg > 1: path += '%d/' % pg
+        lst, pages = self._list(path, pg)
+        return {'list': lst, 'page': pg, 'pagecount': pages,
+                'limit': SIZE, 'total': pages * SIZE}
+    def _detail_page(self, vid, deadline):
+        page, base = self._fetch('/video/%s/' % vid, deadline)
+        if '404 页面不存在' in page or 'article-videos' not in page:
+            raise RuntimeError('站点上找不到这部片了')
+        return page, base
+    def detailContent(self, ids):
+        vid = str(ids[0] if ids else '')
+        m = re.search(r'/video/(\d+)/', vid) or re.match(r'^(\d+)$', vid.strip())
+        vid = m.group(1) if m else ''
+        if not vid:
+            return {'list': [{'vod_id': 'diag', 'vod_name': '⚠ 汤头条信息不完整',
+                    'vod_pic': '', 'vod_remarks': '诊断',
+                    'vod_content': '返回列表重新点一次',
+                    'vod_play_from': '汤头条专线', 'vod_play_url': '暂无播放地址$diag'}]}
+        try:
+            page, base = self._detail_page(vid, time.time() + 13)
+        except Exception as e:
+            return {'list': [{'vod_id': vid, 'vod_name': '⚠ %s' % e, 'vod_pic': '',
+                    'vod_remarks': '诊断', 'vod_content': str(e),
+                    'vod_play_from': '汤头条专线', 'vod_play_url': '暂无播放地址$diag'}]}
+        title = ''
+        for pat in (r'<span class="title">([^<]+)</span>',
+                    r'<meta[^>]*property=["\']og:title["\'][^>]*content=["\']([^"\']+)["\']',
+                    r'<meta[^>]*content=["\']([^"\']+)["\'][^>]*property=["\']og:title["\']',
+                    r'<title>([^<]*)</title>'):
+            mt = re.search(pat, page, re.I)
+            if mt and mt.group(1).strip():
+                title = html.unescape(mt.group(1)); break
+        title = re.sub(r'\s+', ' ', title).strip()
+        if ' - 汤头条' in title:
+            title = title.split(' - 汤头条')[0].strip()
+        if not title or self._banned(title):
+            return {'list': [{'vod_id': vid, 'vod_name': '⚠ 汤头条本片已过滤',
+                    'vod_pic': '', 'vod_remarks': '诊断', 'vod_content': '',
+                    'vod_play_from': '汤头条专线', 'vod_play_url': '暂无播放地址$diag'}]}
+        pic = ''
+        mp = (re.search(r'<meta[^>]*property=["\']og:image["\'][^>]*content=["\']([^"\']+)["\']', page, re.I)
+              or re.search(r'<meta[^>]*content=["\']([^"\']+)["\'][^>]*property=["\']og:image["\']', page, re.I))
+        if mp: pic = urljoin(base + '/', html.unescape(mp.group(1).strip()))
+        views = ''
+        mv = re.search(r'<span class="people">([\s\S]*?)</span>', page)
+        if mv:
+            views = re.sub(r'\s+', ' ', html.unescape(re.sub(r'<[^>]+>', '', mv.group(1)))).strip()
+        tags, seen = [], set()
+        for t in re.findall(r'href="/tag/([^"/]+)/"', page):
+            t = html.unescape(unquote(t)).strip()
+            if t and t not in seen and not self._banned(t) and len(tags) < 12:
+                seen.add(t); tags.append(t)
+        content = ' '.join(x for x in [views, '标签: ' + ' '.join(tags) if tags else ''] if x)
+        return {'list': [{'vod_id': vid, 'vod_name': title, 'vod_pic': pic,
+                'vod_remarks': views, 'vod_content': content,
+                'vod_play_from': '汤头条专线', 'vod_play_url': '正片$%s' % vid}]}
+    def playerContent(self, flag, id, vipFlags):
+        m = re.search(r'/video/(\d+)/', str(id or '')) or re.match(r'^(\d+)$', str(id or '').strip())
+        if not m:
+            return {'parse': 0, 'url': '', 'header': {}}
+        vid = m.group(1)
+        try:
+            page, base = self._detail_page(vid, time.time() + 13)
+        except Exception:
+            return {'parse': 0, 'url': '', 'header': {}}
+        media = ''
+        mu = re.search(r'data-url="([^"]+)"', page)
+        if mu:
+            media = html.unescape(mu.group(1)).strip()
+            if media and not re.match(r'https?://', media, re.I):
+                mc = re.search(r'data-cdnline="([^"]+)"', page)
+                cdn = html.unescape(mc.group(1)).strip().rstrip('/') if mc else CDN_FALLBACK
+                media = cdn + '/' + media.lstrip('/')
+        if not media or '.m3u8' not in media:
+            mm = re.search(r'https?://[^\s"\'<>]+\.m3u8[^\s"\'<>]*', page)
+            media = html.unescape(mm.group(0)) if mm else ''
+        if not re.match(r'https://', media or '', re.I) or '.m3u8' not in media:
+            return {'parse': 0, 'url': '', 'header': {}}
+        header = {'Referer': '%s/video/%s/' % (base, vid), 'User-Agent': UA}
+        return {'parse': 0, 'url': media, 'header': header}
+    # ---- misc ----
+    def localProxy(self, param):
+        return [404, 'text/plain; charset=utf-8', b'no proxy needed']
+    def proxy(self, param):
+        return self.localProxy(param)
+    def isVideoFormat(self, url):
+        u = str(url or '').lower()
+        return '.m3u8' in u or '.mp4' in u
+    def manualVideoCheck(self):
+        return False

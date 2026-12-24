@@ -341,6 +341,60 @@
    "searchable": 1,
    "quickSearch": 1,
    "filterable": 1
+  },
+  {
+   "key": "jinguo",
+   "name": "[短剧] 禁果短剧",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/禁果短剧.py?v=20261224r",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "yeshe",
+   "name": "[短剧] 夜社短剧",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/夜社短剧.py?v=20261224r",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "xingkong",
+   "name": "[综合] 星空中文影院",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/星空中文影院.py?v=20261224r",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "mogu",
+   "name": "[综合] 蘑菇视频",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/蘑菇视频.py?v=20261224r",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "insav",
+   "name": "[AV] INSAV",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/INSAV.py?v=20261224r",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "tangtoutiao",
+   "name": "[吃瓜] 汤头条",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/汤头条.py?v=20261224r",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
   }
  ],
  "lives": []
