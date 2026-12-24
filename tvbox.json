@@ -310,7 +310,7 @@
       "key": "juhezhibo",
       "name": "[直播] 聚合直播",
       "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/聚合直播.py?v=20261224d",
+      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/聚合直播.py?v=20261224e",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 1

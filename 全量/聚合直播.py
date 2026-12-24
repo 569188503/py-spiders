@@ -256,16 +256,30 @@ class Spider(_BaseSpider):
             {'type_name': '网易CC', 'type_id': 'wangyi'},
         ]
         filters = {
-            'huya': [{'key': 'cate', 'name': '分类', 'value': [
-                {'n': '全部', 'v': ''}, {'n': '网游', 'v': '1'}, {'n': '单机', 'v': '2'},
-                {'n': '娱乐', 'v': '8'}, {'n': '手游', 'v': '3'}]}],
-            'douyu': [{'key': 'cate', 'name': '分类', 'value': [
-                {'n': '全部', 'v': ''}, {'n': '网游', 'v': '1'}, {'n': '手游', 'v': '2'},
-                {'n': '娱乐', 'v': '3'}]}],
-            'bili': [{'key': 'cate', 'name': '分类', 'value': [
-                {'n': '全部', 'v': ''}, {'n': '网游', 'v': '2'}, {'n': '手游', 'v': '3'},
-                {'n': '单机', 'v': '6'}, {'n': '娱乐', 'v': '1'}, {'n': '虚拟主播', 'v': '9'},
-                {'n': '生活', 'v': '10'}, {'n': '知识', 'v': '11'}, {'n': '赛事', 'v': '13'}]}],
+            'huya': [{'key': 'cate', 'name': '小分类', 'value': [
+                {'n': '全部', 'v': ''}, {'n': '一起看', 'v': '2135'}, {'n': '英雄联盟', 'v': '1'},
+                {'n': '王者荣耀', 'v': '2336'}, {'n': '星秀', 'v': '1663'}, {'n': '交友', 'v': '4079'},
+                {'n': '体育', 'v': '2356'}, {'n': '二次元', 'v': '2633'}, {'n': '户外', 'v': '2165'},
+                {'n': '三角洲行动', 'v': '9449'}, {'n': '和平精英', 'v': '3203'}, {'n': '我的世界', 'v': '1732'},
+                {'n': '主机游戏', 'v': '1964'}, {'n': '音乐', 'v': '3793'}, {'n': '原创', 'v': '6861'},
+                {'n': '地下城与勇士', 'v': '2'}, {'n': '穿越火线', 'v': '4'}, {'n': 'QQ飞车', 'v': '9'},
+                {'n': '炉石传说', 'v': '393'}, {'n': '第五人格', 'v': '3115'}]}],
+            'douyu': [{'key': 'cate', 'name': '小分类', 'value': [
+                {'n': '全部', 'v': ''}, {'n': '一起看', 'v': 'c2_208'}, {'n': '网游竞技', 'v': 'c1_1'},
+                {'n': '单机热游', 'v': 'c1_15'}, {'n': '手游休闲', 'v': 'c1_9'}, {'n': '娱乐天地', 'v': 'c1_2'},
+                {'n': '颜值', 'v': 'c1_8'}, {'n': '科技文化', 'v': 'c1_11'}, {'n': '语音互动', 'v': 'c1_20'},
+                {'n': '语音直播', 'v': 'c1_18'}, {'n': '正能量', 'v': 'c1_13'}, {'n': '赛车竞技', 'v': 'c1_22'}]}],
+            'bili': [{'key': 'cate', 'name': '小分类', 'value': [
+                {'n': '全部', 'v': ''}, {'n': '网游', 'v': 'c1_2'}, {'n': '手游', 'v': 'c1_3'},
+                {'n': '单机', 'v': 'c1_6'}, {'n': '娱乐', 'v': 'c1_1'}, {'n': '电台', 'v': 'c1_5'},
+                {'n': '虚拟主播', 'v': 'c1_9'}, {'n': '生活', 'v': 'c1_10'}, {'n': '知识', 'v': 'c1_11'},
+                {'n': '赛事', 'v': 'c1_13'}]}],
+            'wangyi': [{'key': 'cate', 'name': '小分类', 'value': [
+                {'n': '全部', 'v': ''}, {'n': '风华正茂', 'v': '9079'}, {'n': '蛋仔派对', 'v': '9141'},
+                {'n': '梦幻西游电脑版', 'v': '3'}, {'n': '梦幻西游手游', 'v': '25'}, {'n': '逆水寒手游', 'v': '9148'},
+                {'n': '倩女幽魂手游', 'v': '30'}, {'n': '逆水寒', 'v': '9051'}, {'n': '炉石传说', 'v': '1005'},
+                {'n': '第五人格', 'v': '9045'}, {'n': '守望先锋', 'v': '1007'}, {'n': '大话西游手游', 'v': '28'},
+                {'n': '永劫无间', 'v': '9133'}]}],
         }
         return {'class': classes, 'filters': filters,
                 'list': self.homeVideoContent().get('list', [])}
@@ -331,36 +345,45 @@ class Spider(_BaseSpider):
                 'limit': len(clean), 'total': len(clean)}
 
     def wyccContent(self, tid, pg, filter, extend, vdata):
-        params = {
-            'format': 'json',
-            'start': (int(pg) - 1) * 20,
-            'size': '20',
-        }
-        response = self.fetch(f'{self.hosts[tid]}/api/category/live/', params=params, headers=self.headers[0]).json()
+        cate = str(extend.get('cate') or '')
+        if cate:
+            if int(pg) > 1:
+                return vdata, int(pg)
+            params = {'format': 'json', 'start': 0, 'size': '100'}
+        else:
+            params = {'format': 'json', 'start': (int(pg) - 1) * 20, 'size': '20'}
+        response = self.fetch(f'{self.hosts["wangyi"]}/api/category/live/', params=params, headers=self.headers[0]).json()
         for i in response['lives']:
+            if cate and str(i.get('gametype')) != cate:
+                continue
             if i.get('cuteid'):
                 bvdata = self.buildvod(
-                    vod_id=f"{tid}@@{i['cuteid']}",
+                    vod_id=f"wangyi@@{i['cuteid']}",
                     vod_name=i.get('title'),
                     vod_pic=i.get('cover'),
                     vod_remarks=i.get('nickname'),
                     style={"type": "rect", "ratio": 1.33}
                 )
                 vdata.append(bvdata)
-        return vdata, 9999
+        return vdata, (1 if cate else 9999)
 
     def biliContent(self, tid, pg, filter, extend, vdata):
         """B站分类内容 - 使用WBI签名绕过风控 [^30^][^90^]"""
         try:
             # 分类列表 - 显示子分类
             if extend.get('cate') and pg == '1' and 'click' not in tid:
-                # 从已保存的分类数据中找到对应分类的子分类
+                cate = str(extend['cate']).replace('c1_', '')
+                if not getattr(self, 'bili_areas', None):
+                    try:
+                        self.process_bili()
+                    except Exception:
+                        pass
                 if hasattr(self, 'bili_areas'):
                     for area in self.bili_areas:
-                        if str(area['id']) == extend['cate']:
+                        if str(area['id']) == cate:
                             for sub_area in area.get('list', []):
                                 v = self.buildvod(
-                                    vod_id=f"click_{tid}@@{extend['cate']}@@{sub_area['id']}",
+                                    vod_id=f"click_bili@@{cate}@@{sub_area['id']}",
                                     vod_name=sub_area.get('name'),
                                     vod_pic=sub_area.get('pic'),
                                     vod_tag=1,
@@ -380,11 +403,11 @@ class Spider(_BaseSpider):
                 area_id = ids[2]
             else:
                 # 默认使用分类ID作为parent_area_id，area_id为0表示该分类下所有
-                parent_area_id = extend.get('cate', '2')  # 默认网游
+                parent_area_id = str(extend.get('cate') or '2').replace('c1_', '')
                 area_id = 0
             
             # 现行可用接口 room/v1/area/getRoomList（second/getList 现返 -352）
-            api_url = f'{self.hosts[tid][0]}/room/v1/area/getRoomList'
+            api_url = f'{self.hosts["bili"][0]}/room/v1/area/getRoomList'
             params = {
                 'parent_area_id': parent_area_id or 0,
                 'area_id': area_id,
@@ -406,7 +429,7 @@ class Spider(_BaseSpider):
                             online_str = str(online)
                         
                         v = self.buildvod(
-                            f"{tid}@@{room['roomid']}",
+                            f"bili@@{room['roomid']}",
                             room.get('title', '未知标题'),
                             room.get('cover') or room.get('user_cover') or room.get('system_cover'),
                             f"{online_str}人",
@@ -433,76 +456,62 @@ class Spider(_BaseSpider):
             return vdata, 1
 
     def huyaContent(self, tid, pg, filter, extend, vdata):
-        if extend.get('cate') and pg == '1' and 'click' not in tid:
-            id = extend.get('cate')
-            data = self.fetch(f'{self.referers[tid]}/liveconfig/game/bussLive?bussType={id}',
-                              headers=self.headers[1]).json()
-            for i in data['data']:
+        gid = ''
+        if 'click' in str(tid):
+            gid = str(tid).split('@@')[-1]
+        elif extend.get('cate'):
+            gid = str(extend['cate'])
+        game = f'&gameId={gid}' if gid else ''
+        data = self.fetch(f'{self.hosts["huya"][0]}/cache.php?m=LiveList&do=getLiveListByPage&tagAll=0{game}&page={pg}',
+                          headers=self.headers[1]).json()
+        for i in data['data']['datas']:
+            if i.get('profileRoom'):
                 v = self.buildvod(
-                    vod_id=f"click_{tid}@@{int(i['gid'])}",
-                    vod_name=i.get('gameFullName'),
-                    vod_pic=f'https://huyaimg.msstatic.com/cdnimage/game/{int(i["gid"])}-MS.jpg',
-                    vod_tag=1,
-                    style={"type": "oval", "ratio": 1}
-                )
-                vdata.append(v)
-            return vdata, 1
-        else:
-            gid = ''
-            if 'click' in tid:
-                ids = tid.split('_')[1].split('@@')
-                tid = ids[0]
-                gid = f'&gameId={ids[1]}'
-            data = self.fetch(f'{self.hosts[tid][0]}/cache.php?m=LiveList&do=getLiveListByPage&tagAll=0{gid}&page={pg}',
-                              headers=self.headers[1]).json()
-            for i in data['data']['datas']:
-                if i.get('profileRoom'):
-                    v = self.buildvod(
-                        f"{tid}@@{i['profileRoom']}",
-                        i.get('introduction'),
-                        i.get('screenshot'),
-                        str(int(i.get('totalCount', '1')) / 10000) + '万',
-                        0,
-                        i.get('nick'),
-                        style={"type": "rect", "ratio": 1.33}
-
-                    )
-                    vdata.append(v)
-            return vdata, 9999
-
-    def douyuContent(self, tid, pg, filter, extend, vdata):
-        if extend.get('cate') and pg == '1' and 'click' not in tid:
-            for i in self.dyufdata['data']['cate2Info']:
-                if str(i['cate1Id']) == extend['cate']:
-                    v = self.buildvod(
-                        vod_id=f"click_{tid}@@{i['cate2Id']}",
-                        vod_name=i.get('cate2Name'),
-                        vod_pic=i.get('icon'),
-                        vod_remarks=i.get('count'),
-                        vod_tag=1,
-                        style={"type": "oval", "ratio": 1}
-                    )
-                    vdata.append(v)
-            return vdata, 1
-        else:
-            path = f'/japi/weblist/apinc/allpage/6/{pg}'
-            if 'click' in tid:
-                ids = tid.split('_')[1].split('@@')
-                tid = ids[0]
-                path = f'/gapi/rkc/directory/mixList/2_{ids[1]}/{pg}'
-            url = f'{self.hosts[tid]}{path}'
-            data = self.fetch(url, headers=self.headers[1]).json()
-            for i in data['data']['rl']:
-                v = self.buildvod(
-                    vod_id=f"{tid}@@{i['rid']}",
-                    vod_name=i.get('rn'),
-                    vod_pic=i.get('rs16'),
-                    vod_year=str(int(i.get('ol', 1)) / 10000) + '万',
-                    vod_remarks=i.get('nn'),
+                    f"huya@@{i['profileRoom']}",
+                    i.get('introduction'),
+                    i.get('screenshot'),
+                    str(int(i.get('totalCount', '1')) / 10000) + '万',
+                    0,
+                    i.get('nick'),
                     style={"type": "rect", "ratio": 1.33}
                 )
                 vdata.append(v)
-            return vdata, 9999
+        return vdata, 9999
+
+    def douyuContent(self, tid, pg, filter, extend, vdata):
+        cate = str(extend.get('cate') or '')
+        if cate.startswith('c1_') and pg == '1' and 'click' not in str(tid):
+            if not getattr(self, 'dyufdata', None):
+                self.process_douyu()
+            subs = [i for i in self.dyufdata['data']['cate2Info']
+                    if str(i['cate1Id']) == cate[3:] and not _blocked_minor(i.get('cate2Name'))]
+            subs.sort(key=lambda x: -(x.get('count') or 0))
+            for i in subs[:150]:
+                vdata.append(self.buildvod(
+                    vod_id=f"click_douyu@@{i['cate2Id']}",
+                    vod_name=i.get('cate2Name'),
+                    vod_pic=i.get('icon') or i.get('pic'),
+                    vod_remarks=str(i.get('count') or '') + '个房间',
+                    vod_tag=1,
+                    style={"type": "oval", "ratio": 1}
+                ))
+            return vdata, 1
+        path = f'/japi/weblist/apinc/allpage/6/{pg}'
+        if 'click' in str(tid):
+            path = f"/gapi/rkc/directory/mixList/2_{str(tid).split('@@')[-1]}/{pg}"
+        elif cate.startswith('c2_'):
+            path = f'/gapi/rkc/directory/mixList/2_{cate[3:]}/{pg}'
+        data = self.fetch(f'{self.hosts["douyu"]}{path}', headers=self.headers[1]).json()
+        for i in data['data']['rl']:
+            vdata.append(self.buildvod(
+                vod_id=f"douyu@@{i['rid']}",
+                vod_name=i.get('rn'),
+                vod_pic=i.get('rs16'),
+                vod_year=str(int(i.get('ol', 1)) / 10000) + '万',
+                vod_remarks=(i.get('nn') or '') + (' · ' + i['c2name'] if i.get('c2name') else ''),
+                style={"type": "rect", "ratio": 1.33}
+            ))
+        return vdata, 9999
 
     def detailContent(self, ids):
         if not hasattr(self, 'bili_wbi_keys'):
