@@ -3911,7 +3911,7 @@ def _hg_pb_identity_file():
 def _hg_pb_identity(force_new=False):
     with _HG_PB_LOCK:
         ident = _HG_PB_STATE["identity"]
-        exhausted = _HG_PB_STATE["fetches"] >= 20
+        exhausted = _HG_PB_STATE["fetches"] >= 3
         cooled = time.time() - _HG_PB_STATE["last_rotate"] >= 15
         if ident and not force_new and not (exhausted and cooled):
             return ident
@@ -3925,7 +3925,7 @@ def _hg_pb_identity(force_new=False):
                 did = str(data.get("device_id") or ""); iid = str(data.get("iid") or "")
                 cdid = str(data.get("cdid") or "")
                 age = time.time() - float(data.get("ts") or 0)
-                if did.isdigit() and iid.isdigit() and cdid and age < 86400:
+                if did.isdigit() and iid.isdigit() and cdid and age < 60:
                     ident = {"device_id": did, "iid": iid, "cdid": cdid}
                     with _HG_PB_LOCK:
                         _HG_PB_STATE.update(identity=ident, fetches=0, last_rotate=time.time())
@@ -4128,12 +4128,9 @@ def _hg_pb_fetch_once(vid, identity):
 # 纯 HTTP 签名链已被上游判空（200 空体），preload 是现行首选入口；
 # 沙箱境外 IP 三主机全空，手机国内 IP 应通。失败再走 ttEncrypt 链。
 _HG_PRELOAD_HOSTS = (
-    "https://reading.snssdk.com",
     "https://api5-normal-sinfonlineb.fqnovel.com",
     "https://api5-normal-sinfonlinec.fqnovel.com",
     "https://api5-normal-lq.fqnovel.com",
-    "https://api5-normal-lf.fqnovel.com",
-    "https://api5-normal-sinfonlinea.fqnovel.com",
 )
 _HG_PRELOAD_QUERY = (
     "klink_egdi=AAI29o4dI-eMiO73_SRSbZ_0By1v3fUSriNeu8-L951MoXhWT88pzj5B"
@@ -4164,8 +4161,8 @@ def _hg_preload_model(video_id):
         "dr_scene": "preload",
         "mixed_video_id_map": {"1004": [vid]},
     }, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    results = {}
-    def _one(host):
+    last_err = None
+    for host in _HG_PRELOAD_HOSTS:
         try:
             resp = requests.post(
                 host + "/novel/player/multi_video_model/preload/v1?"
@@ -4184,36 +4181,120 @@ def _hg_preload_model(video_id):
                 if isinstance(j, Mapping) and str(j.get("Code", j.get("code", 0))) == "0":
                     model = _hg_pb_model_of(j.get("data"), vid, single=False)
             if model and model.get("video_list"):
-                results[host] = model
-                return
-            results[host] = HongguoPluginError(
-                "preload 空响应 HTTP %s" % resp.status_code, code="HG_E_SIGN_REJECTED")
-        except Exception as err:
-            results[host] = err
-    threads = []
-    for host in _HG_PRELOAD_HOSTS:
-        t = threading.Thread(target=_one, args=(host,), daemon=True)
-        t.start(); threads.append(t)
-    deadline = time.time() + 7
-    for t in threads:
-        t.join(max(0.1, deadline - time.time()))
-        for host, val in list(results.items()):
-            if isinstance(val, Mapping):
                 _hg_diag("sign", "hit", api="preload", sign="none",
                          host=urlparse(host).netloc)
-                return dict(val)
-    for host, val in results.items():
-        if isinstance(val, Mapping):
-            return dict(val)
-        _hg_diag("sign", "miss", api="preload", sign="none",
-                 host=urlparse(host).netloc, code=_hg_err_code(val))
-    raise HongguoPluginError("preload 六主机空响应", code="HG_E_SIGN_REJECTED")
+                return dict(model)
+            last_err = HongguoPluginError(
+                "preload 空响应 HTTP %s" % resp.status_code, code="HG_E_SIGN_REJECTED")
+            _hg_diag("sign", "miss", api="preload", sign="none",
+                     host=urlparse(host).netloc, code="HG_E_SIGN_REJECTED")
+            # 空响应/风控是出口级判定，换主机重复打只会延长判空（上游同口径）。
+            break
+        except Exception as err:
+            last_err = err
+            _hg_diag("sign", "miss", api="preload", sign="none",
+                     host=urlparse(host).netloc, code=_hg_err_code(err))
+            continue
+    raise last_err or HongguoPluginError("preload 空响应", code="HG_E_SIGN_REJECTED")
+
+
+
+# ===== 2026-12-24 currentApp 通道（kid941005/hongguo-web v0.20 现行）=====
+# preload 空后、旧签名链前：74732 设备档 video_tab GET（全档）→ 单集扁平
+# gzip POST（720P 兜底）。签名同 V5 branch12。空/403 即停，不换主机连打。
+_HG_CA_DEVICE = {
+    "aid": "8662", "app_name": "novelread", "version_code": "74732",
+    "version_name": "7.4.7.32", "update_version_code": "74732",
+    "manifest_version_code": "74732", "os": "android", "ssmix": "a",
+    "channel": "update_64", "device_platform": "android",
+    "device_type": "25053RT47C", "device_brand": "Redmi",
+    "os_version": "16", "os_api": "36", "ac": "wifi", "language": "zh",
+    "host_abi": "arm64-v8a",
+}
+_HG_CA_TAB_UA = ("com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; "
+                 "25053RT47C; Build/BP2A.250605.031.A3; "
+                 "Cronet/TTNetVersion:04657795 2026-01-23 "
+                 "QuicVersion:c67e9834 2025-09-08)")
+
+
+def _hg_current_app_model(vid):
+    identity = _hg_pb_identity()
+    base_values = dict(_HG_CA_DEVICE)
+    base_values.update({"iid": identity["iid"], "cdid": identity["cdid"],
+                        "device_id": identity["device_id"]})
+    # 1) video_tab GET 全档
+    values = dict(base_values)
+    values.update({"video_id": str(vid), "video_id_type": "0",
+                   "device_level": "1", "need_all_video_definition": "1",
+                   "need_mp4_align": "0", "use_os_player": "0",
+                   "video_platform": "1024", "source": "0", "from_video_id": ""})
+    url, sig = _hg_pb_sign(
+        "https://api5-normal-sinfonlineb.fqnovel.com"
+        "/reading/bookapi/video_tab/multi_video_model/v1/", values, None)
+    headers = {"User-Agent": _HG_CA_TAB_UA,
+               "Accept": "application/json; charset=utf-8",
+               "Accept-Language": "zh-CN,zh;q=0.9"}
+    headers.update(sig)
+    try:
+        resp = requests.get(url, headers=headers, timeout=8, allow_redirects=False)
+        if resp.status_code == 200 and (resp.content or b"").strip():
+            j = resp.json()
+            if isinstance(j, Mapping) and str(j.get("Code", j.get("code", 0))) == "0":
+                model = _hg_pb_model_of(j.get("data"), vid, single=False)
+                if model and model.get("video_list"):
+                    _hg_diag("sign", "hit", api="currentAppTab", sign="v5")
+                    return model
+    except Exception:
+        pass
+    _hg_diag("sign", "miss", api="currentAppTab", sign="v5",
+             code="HG_E_SIGN_REJECTED")
+    # 2) 单集扁平 gzip POST
+    import gzip as _gzip
+    payload = {"video_id": str(vid), "video_id_type": 0, "device_level": 4,
+               "need_all_video_definition": True, "need_mp4_align": False,
+               "use_os_player": False, "video_platform": 1024,
+               "source": 4, "from_video_id": ""}
+    body = _gzip.compress(json.dumps(
+        payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    for host in ("reading.snssdk.com", "api5-normal-sinfonlineb.fqnovel.com",
+                 "api5-normal-hl.fqnovel.com", "api5-normal-lf.fqnovel.com"):
+        url, sig = _hg_pb_sign(
+            "https://" + host + "/novel/player/video_model/v1/",
+            dict(base_values), body)
+        headers = {"User-Agent": "okhttp/4.12.0",
+                   "Accept": "application/json",
+                   "Content-Type": "application/json; charset=utf-8",
+                   "Content-Encoding": "gzip",
+                   "x-ss-stub": hashlib.md5(body).hexdigest().upper()}
+        headers.update(sig)
+        try:
+            resp = requests.post(url, headers=headers, data=body, timeout=8,
+                                 allow_redirects=False)
+        except Exception:
+            continue
+        if resp.status_code in (403, 429):
+            break
+        if resp.status_code == 200:
+            if (resp.content or b"").strip():
+                try:
+                    j = resp.json()
+                except Exception:
+                    j = {}
+                if isinstance(j, Mapping) and str(j.get("Code", j.get("code", 0))) == "0":
+                    model = _hg_pb_model_of(j.get("data"), vid, single=True)
+                    if model and model.get("video_list"):
+                        _hg_diag("sign", "hit", api="currentApp", sign="v5", host=host)
+                        return model
+            break  # 200 空/无模型：出口级判空，换主机无意义
+        _hg_diag("sign", "miss", api="currentApp", sign="v5", host=host,
+                 code="HG_E_SIGN_REJECTED")
+    raise HongguoPluginError("currentApp 空响应", code="HG_E_SIGN_REJECTED")
 
 
 def _hg_pb_video_model(video_id):
     """现行链路入口：身份轮换 + 被判空换新身份重试一次。"""
     last_err = None
-    for attempt in range(1):
+    for attempt in range(2):
         identity = _hg_pb_identity(force_new=(attempt > 0))
         try:
             model = _hg_pb_fetch_once(video_id, identity)
@@ -4223,6 +4304,8 @@ def _hg_pb_video_model(video_id):
         except Exception as err:
             last_err = err
             if _hg_err_code(err) != "HG_E_SIGN_REJECTED" or attempt >= 1:
+                raise
+            if time.time() - _HG_PB_STATE.get("last_reject_rotate", 0) < 15:
                 raise
             with _HG_PB_LOCK:
                 _HG_PB_STATE["last_reject_rotate"] = time.time()
@@ -4252,6 +4335,17 @@ def _video_model_rotating(video_id: str, config: Mapping[str, Any]) -> dict[str,
         tried.append("preload:%s" % _hg_err_code(err))
         _hg_diag("sign", "miss", api="preload", sign="none",
                  code=_hg_err_code(err), ms=_hg_ms(started))
+    try:
+        return _hg_current_app_model(video_id)
+    except Exception as err:
+        tried.append("currentApp:%s" % _hg_err_code(err))
+        _hg_diag("sign", "miss", api="currentApp", sign="v5",
+                 code=_hg_err_code(err), ms=_hg_ms(started))
+    if time.time() - started > 12:
+        tried.append("ttidentity:budget")
+        _HG_PB_STATE["last_tried"] = ",".join(tried)
+        raise HongguoPluginError("上游取流接口返回空响应（HTTP 200）",
+                                 code="HG_E_SIGN_REJECTED")
     try:
         return _hg_pb_video_model(video_id)
     except Exception as err:
@@ -10564,10 +10658,10 @@ class Spider(_BaseSpider):
                 "header": {"User-Agent": UA, "Referer": SITE + "/"},
             }
         return {
-            "parse": 1,
+            "parse": 0,
             "jx": 0,
             "playUrl": "",
-            "url": SITE + "/",
+            "url": "",
             "msg": "红果取流失败：" + (reason or "无可用播放路由") + " 通道:" + str(_HG_PB_STATE.get("last_tried") or "-") + " AES:" + AES_BACKEND,
             "header": {"User-Agent": UA},
         }
