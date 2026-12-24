@@ -1,7 +1,7 @@
 #!/usr/bin/python
 # -*- coding: utf-8 -*-
 """
-汤头条 (tangttiao.cc) TVBox py源 v20261224b
+汤头条 (tangttiao.cc) TVBox py源 v20261224w
 来源: 插件JS 汤头条.js (m.tangttiao.cc, 混淆) 逆向协议移植,
 另参考海阔流苏模板 csdown.js (旧 api host dpi4.tbrapi.org /pwa.php,
 与现站 HTML 结构不同, 本源按插件现行协议走 HTML 抠取)。
@@ -29,6 +29,12 @@ cdnPickBest 自选线路)。整段代理缓冲 10-12MB 切片手机播不了, �
 https 兜底; 截断 partial 抢救 (IncompleteRead.partial 不丢), 卡片够数
 即用不等 </html>; 页缓存120秒 home/category 不重复拉。
 移动关VPN直连待手机验 (VM走代理, 验不出移动拦不拦)。
+2026-12-24晚追到底: 镜像无参tvbox仍缓存旧版(key未换/api旧版),
+壳按旧key+旧api缓存旧py, 刷新也拿不到修复版, 手机一直没内容。
+故换key+换api镜像域名+版本号w破三层缓存, 并单独发带版本号订阅。
+同时取页改 identity 不压缩 (gzip截断解不出卡片), https/http 交替
+轮试 (防壳拦明文http或移动拦https其一), 截断页有4张卡就用,
+诊断卡带版本号+每条线路失败原因, 截图即可定位。
 """
 import sys, re, json, ssl, gzip, time, html
 from urllib.parse import quote, quote_plus, unquote, urljoin, urlparse
@@ -44,7 +50,7 @@ except Exception:
     class _Base: pass
 
 UA = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
-BASES = ['http://tangttiao.cc', 'https://tangttiao.cc',
+BASES = ['https://tangttiao.cc', 'http://tangttiao.cc',
          'https://m.tangttiao.cc', 'https://www.tangttiao.cc']
 CDN_FALLBACK = 'https://fgds54gg.sxtmo.com'
 CDN_HOSTS = ['https://5fgvd.oshaeo.com', 'https://hn45r4e.oshaeo.com']
@@ -212,7 +218,8 @@ class Spider(_Base):
         if left <= 0.5: raise TimeoutError('timeout')
         hdr = {'User-Agent': UA,
                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-               'Accept-Language': 'zh-CN,zh;q=0.9', 'Accept-Encoding': 'gzip'}
+               'Accept-Language': 'zh-CN,zh;q=0.9', 'Accept-Encoding': 'identity',
+               'Connection': 'close'}
         if referer: hdr['Referer'] = referer
         req = urllib.request.Request(url, headers=hdr, method='GET')
         with urllib.request.urlopen(req, timeout=min(3, left), context=_SSL) as r:
@@ -242,7 +249,7 @@ class Spider(_Base):
         """截断页够用判据: 列表卡片够数或详情播放信息已到。"""
         if not txt: return False
         if 'data-url=' in txt and len(txt) >= 30000: return True
-        return txt.count('stui-vodlist__item') >= 12
+        return txt.count('stui-vodlist__item') >= 4
     def _fetch(self, path, deadline=None):
         """多域名轮试, 共享总时限; 返回 (html, 实际base)。http主域优先。"""
         deadline = deadline or (time.time() + 13)
@@ -255,13 +262,13 @@ class Spider(_Base):
         bases = ([self._base] if self._base and self._base not in BASES else []) + list(BASES)
         # 轮试顺序: 前两条 (http/https主域) 多试, m/www 跳https只垫后
         order = bases[:2] * 3 + bases[2:] + bases[:2] * 2
-        last = None; partial = None
+        last = None; partial = None; errs = []
         for base in order:
             if time.time() > deadline - 0.5: break
             try:
                 txt, final = self._raw(base + path, deadline, base + '/')
             except Exception as e:
-                last = e
+                last = e; errs.append('%s:%s' % (base.split('://')[0], type(e).__name__))
                 part = getattr(e, 'partial', b'') or b''
                 if part:
                     try:
@@ -293,13 +300,13 @@ class Spider(_Base):
             self._base = partial[1]
             cache[path] = (time.time(), partial[0], partial[1])
             return partial
-        raise RuntimeError('汤头条线路暂不可用: %s' % last)
+        raise RuntimeError('汤头条线路暂不可用 %s (%s)' % (last, ','.join(errs[-6:])))
     # ---- helpers ----
     def _banned(self, s):
         s = (s or '').lower()
         return any(b in s for b in BAN)
     def _diag(self, msg):
-        return [{'vod_id': 'diag', 'vod_name': '⚠ ' + msg, 'vod_pic': '',
+        return [{'vod_id': 'diag', 'vod_name': '⚠[w版] ' + msg, 'vod_pic': '',
                  'vod_remarks': '诊断', 'vod_content': msg}]
     def _pic(self, pic):
         if not pic: return ''
