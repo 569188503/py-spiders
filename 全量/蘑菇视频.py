@@ -15,7 +15,8 @@ newapi.mgsp.me 的 TXT (Base64 的 {"url":[...]}) 自动发现新域名再试
 兜底 https://biii.winitss.cn), 封面字节 AES-128-CBC 加密,
 key=iv=md5(文件名去扩展名)原始字节, localProxy 纯Python解密懒加载, 不内嵌。
 播放: vod/playurl 带签名 m3u8 (HLS AES-128, key URI 在清单内),
-三线路 默认/海外(9)/优化(8), 详情三条线可选, 单线失败自动降级其余线,
+三线路 优化(8)/默认(1)/海外(9), 播放走 localProxy 重写清单/密钥/切片
+(壳播放器不带UA/移动拦CDN端口时直连播不了, 2026-12-24 手机报障修), 无代理才直连,
 header dict 带 okhttp UA, 线路名蘑菇专线, 集名第1集。
 分类: 2026-12-24 index/all 实测子分类静态硬编码 (父分类 types 返回空,
 必须用子分类 id), 已排除未成年相关分类 4 个 (77/54/66/70),
@@ -463,11 +464,10 @@ class Spider(_Base):
         try: line = int(v.get('line_id') or 1)
         except Exception: line = 1
         lines = []
-        for ln in [line, 9, 8]:
+        for ln in [8, 1, 9]:
             if ln not in lines: lines.append(ln)
-        names = {1: '蘑菇专线', 8: '蘑菇优化线', 9: '蘑菇海外线'}
-        play_from = '$$$'.join(names.get(ln, '蘑菇专线%d' % ln) if i else '蘑菇专线'
-                               for i, ln in enumerate(lines))
+        names = {1: '蘑菇直连线', 8: '蘑菇专线', 9: '蘑菇海外线'}
+        play_from = '$$$'.join(names.get(ln, '蘑菇专线%d' % ln) for ln in lines)
         play_url = '$$$'.join('第1集$%s:%s:%d' % (vid, hls, ln) for ln in lines)
         return {'list': [{'vod_id': vid, 'vod_name': title,
                 'vod_pic': self._pic(base, v.get('cover')),
@@ -483,7 +483,7 @@ class Spider(_Base):
         vid, hls, line = int(m.group(1)), m.group(2), int(m.group(3))
         deadline = time.time() + 13
         lines = []
-        for ln in [line, 1, 9, 8]:
+        for ln in [line, 8, 1, 9]:
             if ln not in lines: lines.append(ln)
         for ln in lines:
             if deadline - time.time() <= 0.5: break
@@ -493,13 +493,57 @@ class Spider(_Base):
                                  deadline=deadline) or {}
                 url = html.unescape(str(data.get('play_url') or '')).replace('\\/', '/')
                 if url:
+                    try: proxy = self.getProxyUrl()
+                    except Exception: proxy = ''
+                    if proxy:
+                        return {'parse': 0, 'url': proxy + '&action=m3u8&url=' + quote_plus(url) + '&f=index.m3u8',
+                                'header': {'User-Agent': UA}}
                     return {'parse': 0, 'url': url, 'header': {'User-Agent': UA}}
             except Exception:
                 continue
         return {'parse': 0, 'url': '', 'header': {'User-Agent': UA}}
+    # ---- play proxy ----
+    def _play_proxy(self, action, url):
+        host = urlparse(url).hostname or ''
+        if not re.match(r'^https?://', url) or '/vodhls/' not in url or not (
+                host.endswith(('.winitss.cn', '.mldbf.cc', '.51danshang.cn'))):
+            return [404, 'text/plain; charset=utf-8', b'bad play url']
+        last = None
+        for _ in range(3):
+            try:
+                req = urllib.request.Request(url, headers={'User-Agent': UA})
+                with urllib.request.urlopen(req, timeout=10, context=_SSL) as r:
+                    content = r.read()
+                if content: break
+            except Exception as e:
+                last = e; content = getattr(e, 'partial', b'') or b''
+                if content and action != 'm3u8': break
+        if not content:
+            return [502, 'text/plain; charset=utf-8', ('play fetch error: %s' % last).encode()]
+        if action == 'seg':
+            return [200, 'video/mp2t', content]
+        if action == 'key':
+            return [200, 'application/octet-stream', content]
+        try: proxy = self.getProxyUrl()
+        except Exception: proxy = ''
+        if not proxy:
+            return [200, 'application/vnd.apple.mpegurl', content]
+        from urllib.parse import urljoin
+        out = []
+        for line in content.decode('utf-8', 'ignore').splitlines():
+            if 'URI="' in line:
+                line = re.sub(r'URI="([^"]+)"',
+                    lambda m: 'URI="' + proxy + '&action=key&url=' + quote_plus(urljoin(url, m.group(1))) + '&f=key.bin"', line)
+            elif line and not line.startswith('#'):
+                line = proxy + '&action=seg&url=' + quote_plus(urljoin(url, line.strip())) + '&f=seg.ts'
+            out.append(line)
+        return [200, 'application/vnd.apple.mpegurl', ('\n'.join(out) + '\n').encode()]
     # ---- cover proxy ----
     def localProxy(self, param):
         param = param or {}
+        action = str(param.get('action') or '')
+        if action in ('m3u8', 'seg', 'key'):
+            return self._play_proxy(action, unquote(str(param.get('url') or '')))
         url = unquote(str(param.get('url') or ''))
         host = urlparse(url).hostname or ''
         learned = urlparse(self._photo).hostname if getattr(self, '_photo', '') else ''

@@ -361,10 +361,10 @@
    "filterable": 1
   },
   {
-   "key": "mogu",
+   "key": "mogu20261224s",
    "name": "[综合] 蘑菇视频",
    "type": 3,
-   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/蘑菇视频.py?v=20261224r",
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/蘑菇视频.py?v=20261224s",
    "searchable": 1,
    "quickSearch": 1,
    "filterable": 1
