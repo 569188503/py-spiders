@@ -248,6 +248,14 @@ class Spider(_BaseSpider):
             print(f"douyu错误: {e}")
             return 'douyu', None
 
+    def _subcats(self):
+        return {
+            'huya': [('一起看','2135'),('英雄联盟','1'),('王者荣耀','2336'),('星秀','1663'),('交友','4079'),('体育','2356'),('二次元','2633'),('户外','2165'),('三角洲行动','9449'),('和平精英','3203'),('我的世界','1732'),('主机游戏','1964'),('音乐','3793'),('原创','6861'),('地下城与勇士','2'),('穿越火线','4'),('QQ飞车','9'),('炉石传说','393'),('第五人格','3115')],
+            'douyu': [('一起看','c2_208'),('网游竞技','c1_1'),('单机热游','c1_15'),('手游休闲','c1_9'),('娱乐天地','c1_2'),('颜值','c1_8'),('科技文化','c1_11'),('语音互动','c1_20'),('语音直播','c1_18'),('正能量','c1_13'),('赛车竞技','c1_22')],
+            'bili': [('网游','c1_2'),('手游','c1_3'),('单机','c1_6'),('娱乐','c1_1'),('电台','c1_5'),('虚拟主播','c1_9'),('生活','c1_10'),('知识','c1_11'),('赛事','c1_13')],
+            'wangyi': [('风华正茂','9079'),('蛋仔派对','9141'),('梦幻西游电脑版','3'),('梦幻西游手游','25'),('逆水寒手游','9148'),('倩女幽魂手游','30'),('逆水寒','9051'),('炉石传说','1005'),('第五人格','9045'),('守望先锋','1007'),('大话西游手游','28'),('永劫无间','9133')],
+        }
+
     def homeContent(self, filter=False):
         classes = [
             {'type_name': '虎牙', 'type_id': 'huya'},
@@ -307,6 +315,9 @@ class Spider(_BaseSpider):
         if not hasattr(self, 'bili_wbi_keys'):
             self.__init__()
         extend = extend if isinstance(extend, dict) else {}
+        if '_sub@@' in str(tid):
+            _plat, _cate = str(tid).split('_sub@@', 1)
+            tid, extend = _plat, {'cate': _cate}
         try:
             pg_num = int(pg)
         except Exception:
@@ -325,6 +336,12 @@ class Spider(_BaseSpider):
                 vdata, pagecount = self.douyuContent(tid, pg, filter, extend, vdata)
         except Exception:
             vdata, pagecount = [], pg_num
+        if pg_num == 1 and str(tid) in ('huya','douyu','bili','wangyi') and not extend.get('cate'):
+            folders = [self.buildvod(vod_id=f"{tid}_sub@@{v}", vod_name='📂 ' + n,
+                                     vod_pic='', vod_remarks='小分类', vod_tag=1,
+                                     style={"type": "oval", "ratio": 1})
+                       for n, v in self._subcats()[str(tid)]]
+            vdata = folders + list(vdata or [])
         seen = set(); clean = []
         for c in vdata or []:
             vid = str(c.get('vod_id') or '')
