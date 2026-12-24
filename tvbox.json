@@ -226,6 +226,15 @@
       "filterable": 1
     },
     {
+      "key": "huangguoai20261224",
+      "name": "[短剧] 黄果AI",
+      "type": 3,
+      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/黄果AI.py?v=20261224",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1
+    },
+    {
       "key": "高考模拟",
       "name": "[吃瓜] 高考模拟",
       "type": 3,
