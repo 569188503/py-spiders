@@ -1,7 +1,7 @@
 #!/usr/bin/python
 # -*- coding: utf-8 -*-
 """
-汤头条 (tangttiao.cc) TVBox py源 v20261224
+汤头条 (tangttiao.cc) TVBox py源 v20261224b
 来源: 插件JS 汤头条.js (m.tangttiao.cc, 混淆) 逆向协议移植,
 另参考海阔流苏模板 csdown.js (旧 api host dpi4.tbrapi.org /pwa.php,
 与现站 HTML 结构不同, 本源按插件现行协议走 HTML 抠取)。
@@ -23,6 +23,11 @@ cdnPickBest 自选线路)。整段代理缓冲 10-12MB 切片手机播不了, �
 13秒总时限多域名挨个试, 播放 header dict 带 Referer+UA,
 线路名汤头条专线, 未成年词过滤分类/标题/搜索, 空结果诊断卡。
 域名轮换 ext 传 {"host":"https://新域名"}; 无发布页可自动发现。
+2026-12-24晚手机没内容: https chunked 经 urllib 高频 IncompleteRead
+(实测约2/3次截断/0字节, curl正常), http://tangttiao.cc 直连
+实测4/4完整0.4秒 (m/www http 跳 https 反而坏)。故 http 主域排第一、
+https 兜底; 截断 partial 抢救 (IncompleteRead.partial 不丢), 卡片够数
+即用不等 </html>; 页缓存120秒 home/category 不重复拉。
 移动关VPN直连待手机验 (VM走代理, 验不出移动拦不拦)。
 """
 import sys, re, json, ssl, gzip, time, html
@@ -39,7 +44,8 @@ except Exception:
     class _Base: pass
 
 UA = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
-BASES = ['https://tangttiao.cc', 'https://m.tangttiao.cc', 'https://www.tangttiao.cc']
+BASES = ['http://tangttiao.cc', 'https://tangttiao.cc',
+         'https://m.tangttiao.cc', 'https://www.tangttiao.cc']
 CDN_FALLBACK = 'https://fgds54gg.sxtmo.com'
 CDN_HOSTS = ['https://5fgvd.oshaeo.com', 'https://hn45r4e.oshaeo.com']
 BAN = ['萝莉', '未成年', '学生', '校园', '校服', '校花', '少女', '嫩妹',
@@ -187,10 +193,11 @@ _CAT_IDS = set(k for k, _ in CATS)
 class Spider(_Base):
     def __init__(self):
         self._base = ''; self._err = ''
-        self._pl_cache = {}; self._key_cache = b''
+        self._pl_cache = {}; self._key_cache = b''; self._page_cache = {}
     def getName(self): return '汤头条'
     def init(self, extend=''):
         self._base = getattr(self, '_base', ''); self._err = ''
+        if not hasattr(self, '_page_cache'): self._page_cache = {}
         try:
             if extend:
                 e = json.loads(extend) if isinstance(extend, str) else extend
@@ -208,13 +215,15 @@ class Spider(_Base):
                'Accept-Language': 'zh-CN,zh;q=0.9', 'Accept-Encoding': 'gzip'}
         if referer: hdr['Referer'] = referer
         req = urllib.request.Request(url, headers=hdr, method='GET')
-        with urllib.request.urlopen(req, timeout=min(4, left), context=_SSL) as r:
+        with urllib.request.urlopen(req, timeout=min(3, left), context=_SSL) as r:
             # 分块读: 整读遇 IncompleteRead 会丢已到数据, 分块能保住截断前缀
             chunks = []
             while True:
                 try:
                     c = r.read(8192)
-                except Exception:
+                except Exception as e:
+                    part = getattr(e, 'partial', b'') or b''
+                    if part: chunks.append(part)
                     break
                 if not c: break
                 chunks.append(c)
@@ -229,46 +238,60 @@ class Spider(_Base):
                         raw = zlib.decompressobj(31).decompress(raw)
                     except Exception: pass
             return raw.decode('utf-8', 'ignore'), r.geturl()
+    def _usable(self, txt):
+        """截断页够用判据: 列表卡片够数或详情播放信息已到。"""
+        if not txt: return False
+        if 'data-url=' in txt and len(txt) >= 30000: return True
+        return txt.count('stui-vodlist__item') >= 12
     def _fetch(self, path, deadline=None):
-        """多域名挨个试, 共享总时限; 返回 (html, 实际base)。"""
+        """多域名轮试, 共享总时限; 返回 (html, 实际base)。http主域优先。"""
         deadline = deadline or (time.time() + 13)
-        bases = ([self._base] if self._base else []) + [b for b in BASES if b != self._base]
-        last = None; partial = None; trunc = 0
-        for base in bases:
-            for _try in range(3):  # 截断页同域名重试再换域名
-                if time.time() > deadline - 0.5: break
-                try:
-                    txt, final = self._raw(base + path, deadline, base + '/')
-                    if not txt or len(txt) < 500:
-                        last = 'empty/short page'; continue
-                    if len(txt) <= 8000 and re.search(
-                            r'just a moment|cf_chl_opt|challenge-platform|attention required',
-                            txt[:6000], re.I):
-                        last = 'cloudflare challenge'; break
-                    m = re.match(r'(https?://[^/]+)', final or '')
-                    real = m.group(1) if m else base
-                    if '</html>' not in txt[-3000:]:
-                        # 正文(卡片至~74KB/详情播放信息至~66KB)已到、只缺尾部广告脚本时直接用
-                        if len(txt) >= 75000 and ('stui-vodlist__item' in txt or 'data-url=' in txt):
-                            self._base = real
-                            return txt, self._base
-                        last = 'truncated page %d bytes' % len(txt)
-                        trunc += 1
+        cache = getattr(self, '_page_cache', None)
+        if cache is None:
+            cache = self._page_cache = {}
+        hit = cache.get(path)
+        if hit and time.time() - hit[0] < 120:
+            return hit[1], hit[2]
+        bases = ([self._base] if self._base and self._base not in BASES else []) + list(BASES)
+        # 轮试顺序: 前两条 (http/https主域) 多试, m/www 跳https只垫后
+        order = bases[:2] * 3 + bases[2:] + bases[:2] * 2
+        last = None; partial = None
+        for base in order:
+            if time.time() > deadline - 0.5: break
+            try:
+                txt, final = self._raw(base + path, deadline, base + '/')
+            except Exception as e:
+                last = e
+                part = getattr(e, 'partial', b'') or b''
+                if part:
+                    try:
+                        txt = part.decode('utf-8', 'ignore')
+                        if self._usable(txt):
+                            self._base = base
+                            cache[path] = (time.time(), txt, base)
+                            return txt, base
                         if partial is None or len(txt) > len(partial[0]):
-                            partial = (txt, real)
-                        if trunc >= 3 and len(partial[0]) >= 70000 and (
-                                'stui-vodlist__item' in partial[0]
-                                or 'data-url=' in partial[0]):
-                            self._base = partial[1]
-                            return partial
-                        continue
-                    self._base = real
-                    return txt, self._base
-                except Exception as e:
-                    last = e
-        if partial and len(partial[0]) >= 40000 and (
-                'stui-vodlist__item' in partial[0] or 'data-url=' in partial[0]):
+                            partial = (txt, base)
+                    except Exception: pass
+                continue
+            if not txt or len(txt) < 500:
+                last = 'empty/short page'; continue
+            if len(txt) <= 8000 and re.search(
+                    r'just a moment|cf_chl_opt|challenge-platform|attention required',
+                    txt[:6000], re.I):
+                last = 'cloudflare challenge'; continue
+            m = re.match(r'(https?://[^/]+)', final or '')
+            real = m.group(1) if m else base
+            if '</html>' in txt[-3000:] or self._usable(txt):
+                self._base = real
+                cache[path] = (time.time(), txt, real)
+                return txt, real
+            last = 'truncated page %d bytes' % len(txt)
+            if partial is None or len(txt) > len(partial[0]):
+                partial = (txt, real)
+        if partial and self._usable(partial[0]):
             self._base = partial[1]
+            cache[path] = (time.time(), partial[0], partial[1])
             return partial
         raise RuntimeError('汤头条线路暂不可用: %s' % last)
     # ---- helpers ----
