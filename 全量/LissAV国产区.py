@@ -18,6 +18,11 @@ KNOWN_MIRRORS = [
     "https://lissav.my"
 ]
 
+_MINOR_TERMS = ("萝莉","幼女","少女","学生妹","校服","水手服","jk","未成年","儿童","小学生","中学生","高中生","初中生","校园","lolita","loli","teen","underage","child")
+def _blocked_minor(text):
+    low=str(text or "").lower()
+    return any(x in low for x in _MINOR_TERMS)
+
 try:
     from base.spider import Spider as BaseSpider
 except Exception:
@@ -82,6 +87,7 @@ class _NetCompat(object):
         method = str(opts.get("method") or "GET").upper()
         post_type = str(opts.get("postType") or "").lower()
         kwargs = {
+            "params": opts.get("params"),
             "headers": headers,
             "timeout": max(1.0, float(opts.get("timeout") or 8000) / 1000.0),
             "verify": False,
@@ -276,6 +282,11 @@ class Spider(BaseSpider):
         self.brandDirector = "影视"
         self._ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
         self.options = {}
+        self._home_cache = (0, [])
+        try:
+            self._install_compat()
+        except Exception:
+            pass
 
     def init(self, extend=""):
         self._install_compat()
@@ -286,7 +297,6 @@ class Spider(BaseSpider):
                 self.options = json.loads(extend)
             except Exception:
                 self.options = {}
-        self._fast_init_host()
         return None
 
     def _to_int(self, value, default=1):
@@ -575,59 +585,39 @@ class Spider(BaseSpider):
 
     def homeContent(self, filter):
         classes = [
-            {"type_name": "🤖 AI成人短剧", "type_id": "domestic/zh-CN/videos/genre/AI成人短剧"},
+            {"type_name": "🔥 最近更新", "type_id": "domestic/zh-CN/videos/recent"},
+            {"type_name": "✨ 新作上市", "type_id": "domestic/zh-CN/videos/new-releases"},
+            {"type_name": "📅 今日热门", "type_id": "domestic/zh-CN/videos/hot/today"},
+            {"type_name": "🏆 本周热门", "type_id": "domestic/zh-CN/videos/hot/week"},
+            {"type_name": "🇨🇳 国产AV", "type_id": "domestic/zh-CN/videos/genre/国产"},
             {"type_name": "🕵 探花系列", "type_id": "domestic/zh-CN/videos/genre/探花"},
             {"type_name": "📱 自拍流出", "type_id": "domestic/zh-CN/videos/genre/自拍"},
-            {"type_name": "🇨🇳 国产AV", "type_id": "domestic/zh-CN/videos/genre/国产"},
-            {"type_name": "🇯🇵 日本精选", "type_id": "asian/zh-CN/videos/genre/日本"},
-            {"type_name": "🔥 最近更新", "type_id": "asian/zh-CN/videos/recent"},
-            {"type_name": "✨ 新作上市", "type_id": "asian/zh-CN/videos/new-releases"},
-            {"type_name": "📅 今日热门", "type_id": "asian/zh-CN/videos/hot/today"},
-            {"type_name": "🏆 本周热门", "type_id": "asian/zh-CN/videos/hot/week"},
-            {"type_name": "👑 本月热门", "type_id": "asian/zh-CN/videos/hot/month"},
-            {"type_name": "🀄 中文字幕", "type_id": "asian/zh-CN/videos/tag/中文字幕"},
-            {"type_name": "💧 无码流出", "type_id": "asian/zh-CN/videos/tag/无码流出"},
-            {"type_name": "💎 4K专区", "type_id": "asian/zh-CN/videos/genre/4K"},
-            {"type_name": "独家", "type_id": "asian/zh-CN/videos/genre/独家"},
-            {"type_name": "高清", "type_id": "asian/zh-CN/videos/genre/高清"},
-            {"type_name": "素人", "type_id": "asian/zh-CN/videos/genre/素人"},
-            {"type_name": "人妻", "type_id": "asian/zh-CN/videos/genre/人妻"},
-            {"type_name": "熟女", "type_id": "asian/zh-CN/videos/genre/熟女"},
-            {"type_name": "巨乳", "type_id": "asian/zh-CN/videos/genre/巨乳"},
-            {"type_name": "美少女", "type_id": "asian/zh-CN/videos/genre/美少女"},
-            {"type_name": "中出", "type_id": "asian/zh-CN/videos/genre/中出"},
-            {"type_name": "剧情", "type_id": "asian/zh-CN/videos/genre/剧情"},
-            {"type_name": "痴女", "type_id": "asian/zh-CN/videos/genre/痴女"},
-            {"type_name": "多人运动", "type_id": "asian/zh-CN/videos/genre/多人运动"},
-            {"type_name": "骑乘", "type_id": "asian/zh-CN/videos/genre/骑乘"},
-            {"type_name": "苗条", "type_id": "asian/zh-CN/videos/genre/苗条"},
-            {"type_name": "潮吹", "type_id": "asian/zh-CN/videos/genre/潮吹"},
-            {"type_name": "NTR", "type_id": "asian/zh-CN/videos/genre/NTR"},
-            {"type_name": "美乳", "type_id": "asian/zh-CN/videos/genre/美乳"},
-            {"type_name": "颜射", "type_id": "asian/zh-CN/videos/genre/颜射"},
-            {"type_name": "企划", "type_id": "asian/zh-CN/videos/genre/企划"},
-            {"type_name": "乱伦", "type_id": "asian/zh-CN/videos/genre/乱伦"},
-            {"type_name": "搭讪", "type_id": "asian/zh-CN/videos/genre/搭讪"},
-            {"type_name": "合集", "type_id": "asian/zh-CN/videos/genre/合集"},
-            {"type_name": "偷拍", "type_id": "asian/zh-CN/videos/genre/偷拍"},
-            {"type_name": "制服", "type_id": "asian/zh-CN/videos/genre/制服"},
-            {"type_name": "女大学生", "type_id": "asian/zh-CN/videos/genre/女大学生"},
-            {"type_name": "自慰", "type_id": "asian/zh-CN/videos/genre/自慰"},
-            {"type_name": "辣妹", "type_id": "asian/zh-CN/videos/genre/辣妹"},
-            {"type_name": "拘束", "type_id": "asian/zh-CN/videos/genre/拘束"},
-            {"type_name": "丝袜", "type_id": "asian/zh-CN/videos/genre/丝袜"},
-            {"type_name": "按摩", "type_id": "asian/zh-CN/videos/genre/按摩"},
-            {"type_name": "女教师", "type_id": "asian/zh-CN/videos/genre/女教师"},
-            {"type_name": "S1风格", "type_id": "asian/zh-CN/videos/genre/S1%20NO.1%20STYLE"},
-            {"type_name": "Madonna", "type_id": "asian/zh-CN/videos/genre/Madonna"}
+            {"type_name": "🤖 AI成人短剧", "type_id": "domestic/zh-CN/videos/genre/AI成人短剧"},
+            {"type_name": "素人", "type_id": "domestic/zh-CN/videos/genre/素人"},
+            {"type_name": "剧情", "type_id": "domestic/zh-CN/videos/genre/剧情"}
         ]
-        result = {"class": classes}
+        result = {"class": classes, "list": self.homeVideoContent().get("list", [])}
         if filter:
             result["filters"] = {}
         return result
 
     def homeVideoContent(self):
-        return {"list": []}
+        try:
+            self._install_compat()
+        except Exception:
+            pass
+        now = _time.time()
+        if self._home_cache[1] and now - self._home_cache[0] < 90:
+            return {"list": list(self._home_cache[1])}
+        try:
+            result = self.categoryContent("domestic/zh-CN/videos/recent", "1", False, {})
+            cards = [c for c in result.get("list", []) if c.get("vod_id") != "diag"]
+        except Exception:
+            cards = []
+        if cards:
+            self._home_cache = (now, list(cards))
+            return {"list": cards}
+        return {"list": [{"vod_id": "diag", "vod_name": "LissAV诊断", "vod_pic": "", "vod_remarks": "列表拉取失败，检查网络或稍后刷新"}]}
 
     def _abs_url(self, url):
         if not url:
@@ -793,31 +783,38 @@ class Spider(BaseSpider):
         return cards
 
     def _page(self, cards, pg, limit=12):
+        cards = [c for c in (cards or []) if not _blocked_minor(c.get("vod_name")) and "/domestic/" in str(c.get("vod_id") or "")]
         pg = self._to_int(pg, 1)
         if pg < 1:
             pg = 1
         if not cards:
             return {
-                "list": [],
+                "list": ([{"vod_id": "diag", "vod_name": "LissAV诊断", "vod_pic": "", "vod_remarks": "列表为空，检查网络或稍后刷新"}] if pg == 1 else []),
                 "page": pg,
-                "pagecount": 1,
+                "pagecount": pg,
                 "limit": limit,
                 "total": 0
             }
         return {
             "list": cards,
             "page": pg,
-            "pagecount": pg + 1,
+            "pagecount": (pg + 1 if len(cards) >= limit else pg),
             "limit": limit,
             "total": len(cards)
         }
 
     def categoryContent(self, tid, pg, filter, extend):
+        try:
+            self._install_compat()
+        except Exception:
+            pass
         page_num = self._to_int(pg, 1)
         if page_num < 1:
             page_num = 1
         path = str(tid or "").strip().strip("/")
-        if not (path.startswith("asian/") or path.startswith("domestic/")):
+        if path.startswith("asian/"):
+            path = "domestic/" + path[len("asian/"):]
+        if not path.startswith("domestic/"):
             path = "domestic/zh-CN/" + path
         encoded_path = urllib.parse.quote(
             urllib.parse.unquote(path),
@@ -834,20 +831,26 @@ class Spider(BaseSpider):
         return self._page(cards, page_num)
 
     def searchContent(self, key, quick, pg="1"):
+        try:
+            self._install_compat()
+        except Exception:
+            pass
         page_num = self._to_int(pg, 1)
         if page_num < 1:
             page_num = 1
         keyword = str(key or "").strip()
+        if _blocked_minor(keyword):
+            return {"list": [], "page": page_num, "pagecount": page_num, "limit": 12, "total": 0}
         if not keyword:
             return self._page([], page_num)
         encoded_key = urllib.parse.quote(keyword)
         if page_num > 1:
-            search_url = "/asian/zh-CN/videos/search/%s/page/%d" % (
+            search_url = "/domestic/zh-CN/videos/search/%s/page/%d" % (
                 encoded_key,
                 page_num
             )
         else:
-            search_url = "/asian/zh-CN/videos/search/%s" % encoded_key
+            search_url = "/domestic/zh-CN/videos/search/%s" % encoded_key
         res = self._fetch(search_url)
         if res.get("bounced"):
             return self._page([], page_num)
@@ -1006,6 +1009,7 @@ class Spider(BaseSpider):
         )
         video_uid = m_uid.group(1) if m_uid else ""
         real_m3u8 = ""
+        play_urls = []
         if video_uid and stream_endpoint:
             sep = "&" if "?" in stream_endpoint else "?"
             api_url = "%s%svideo_uid=%s" % (
@@ -1019,9 +1023,13 @@ class Spider(BaseSpider):
             )
             playlist = stream_data.get("playlist", [])
             if isinstance(playlist, list) and playlist:
-                first_item = playlist[0]
-                if isinstance(first_item, dict):
-                    real_m3u8 = str(first_item.get("url", "")).strip()
+                for _item in playlist:
+                    if isinstance(_item, dict):
+                        _u = html_lib.unescape(str(_item.get("url", "")).strip())
+                        if _u.startswith("http") and _u not in play_urls:
+                            play_urls.append(_u)
+                if play_urls:
+                    real_m3u8 = play_urls[0]
             if not real_m3u8:
                 m3u8_matches = re.findall(
                     r"https?://[^\s\"'<>]+\.m3u8[^\s\"'<>]*",
@@ -1051,24 +1059,28 @@ class Spider(BaseSpider):
         content = content.replace("&", "&amp;")
         content = content.replace("<", "&lt;")
         content = content.replace(">", "&gt;")
-        episodes = []
-        if real_m3u8:
-            episodes.append("正片完整版$" + real_m3u8)
-        else:
+        if not play_urls and real_m3u8:
+            play_urls = [real_m3u8]
+        if not play_urls:
             script_videos = re.findall(
                 r"""["'](https?:\\?/\\?/[^"']+\.(?:m3u8|mp4)[^"']*)["']""",
                 html_text,
                 re.I
             )
-            for idx, sv in enumerate(script_videos, 1):
-                clean_url = sv.replace("\\/", "/")
-                episodes.append("备用线路%d$%s" % (idx, clean_url))
-        for rec_vid, rec_title in recs:
-            name = self._clean_ep_name(rec_title)
-            if not name:
-                continue
-            value = rec_vid + "@@@" + name
-            episodes.append(name + "$" + value)
+            for sv in script_videos:
+                clean_url = html_lib.unescape(sv.replace("\\/", "/"))
+                if clean_url not in play_urls:
+                    play_urls.append(clean_url)
+        line_names = []
+        line_eps = []
+        for idx, _u in enumerate(play_urls, 1):
+            _q = ""
+            _m = re.search(r"(1080p|720p|480p|360p|4k)", _u, re.I)
+            if _m:
+                _q = _m.group(1).upper()
+            line_names.append(("LissAV专线%d" % idx) + (("·" + _q) if _q else ""))
+            line_eps.append("第1集$" + _u)
+        episodes = line_eps
         if not episodes:
             return {"list": [], "msg": "播放地址未返回"}
         vod = {
@@ -1082,8 +1094,8 @@ class Spider(BaseSpider):
             "vod_actor": actor_str,
             "vod_director": self.brandDirector,
             "vod_content": content,
-            "vod_play_from": "默认线路",
-            "vod_play_url": "#".join(episodes),
+            "vod_play_from": "$$$".join(line_names) if line_names else "LissAV专线",
+            "vod_play_url": "$$$".join(episodes),
             "style": {"type": "rect", "ratio": self._poster_ratio(vod_pic_raw)}
         }
         if category:
@@ -1137,7 +1149,7 @@ class Spider(BaseSpider):
     def playerContent(self, flag, id, vipFlags):
         if not isinstance(vipFlags, list):
             vipFlags = []
-        raw_id = str(id or "").strip()
+        raw_id = html_lib.unescape(str(id or "").strip())
         if "@@@" in raw_id:
             raw_id = raw_id.split("@@@", 1)[0].strip()
         headers = {
@@ -1145,8 +1157,11 @@ class Spider(BaseSpider):
             "Referer": self.siteUrl + "/",
             "Origin": self.siteUrl
         }
-        if raw_id.startswith("http") and self._has_media_suffix(raw_id):
-            return {"parse": 0, "url": raw_id, "header": headers}
+        if raw_id.startswith("http"):
+            result = {"parse": 0, "url": raw_id, "header": headers}
+            if not self._has_media_suffix(raw_id):
+                result["format"] = "hls"
+            return result
         if raw_id.startswith("vod/"):
             url = self._resolve_play_url(raw_id)
             if not url:

@@ -305,6 +305,33 @@
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 1
+    },
+    {
+      "key": "juhezhibo",
+      "name": "[直播] 聚合直播",
+      "type": 3,
+      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/聚合直播.py?v=20261224d",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1
+    },
+    {
+      "key": "lissavcn",
+      "name": "[AV] LissAV国产区",
+      "type": 3,
+      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/LissAV国产区.py?v=20261224d",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1
+    },
+    {
+      "key": "lissavjp",
+      "name": "[AV] LissAV日本区",
+      "type": 3,
+      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/LissAV日本区.py?v=20261224d",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1
     }
   ],
   "lives": []
