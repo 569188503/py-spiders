@@ -12,7 +12,7 @@ API 全通 (列表/搜索/详情/播放200, m3u8真列表); 插件的 dx150-edge
 (X-HG-Public-JSON:1, 插件 public scope 快捷路径)。
 镜像: 主站 + 插件发布页镜像 (cloudfront x2, thu/pku/fdu...yvpasnlo.cc/
 yixwiihcd.cc, huangguodrama.io) 竞速, 全挂读 huang-guo.pages.dev
-publish.js 自动发现。封面 pic.hfdqcn.cn AES-128-CBC 加密字节,
+publish.js 自动发现。封面 pic.*.cn AES-128-CBC 加密字节 (图床域名会轮换, 通配 pic.*),
 localProxy 纯Python解密懒加载, 不内嵌。
 播放: streams.main m3u8 + cdn authKey/authValue 头, header dict,
 线路名黄果AI专线, 集名一律第N集。搜索服务端 /api/search。
@@ -365,7 +365,7 @@ class Spider(_Base):
     def _pic(self, pic):
         p = html.unescape(str(pic or '')).strip()
         if not p or p.startswith('data:'): return ''
-        if 'pic.hfdqcn.cn' in p or 'pic.qnlycc.cn' in p:
+        if re.search(r'https?://pic\.[^/]+/', p):
             p = p.replace('pic.qnlycc.cn', 'pic.hfdqcn.cn')
             try:
                 base = self.getProxyUrl()
@@ -505,16 +505,24 @@ class Spider(_Base):
     def localProxy(self, param):
         param = param or {}
         url = unquote(str(param.get('url') or ''))
-        if 'pic.hfdqcn.cn' not in url and 'pic.qnlycc.cn' not in url:
+        if not re.search(r'https?://pic\.[^/]+/', url):
             return [404, 'text/plain; charset=utf-8', b'bad pic url']
         url = url.replace('pic.qnlycc.cn', 'pic.hfdqcn.cn')
-        try:
-            req = urllib.request.Request(url, headers={
-                'User-Agent': UA, 'Referer': 'https://huangguoai.com/'})
-            with urllib.request.urlopen(req, timeout=8, context=_SSL) as r:
-                content = r.read()
-        except Exception as e:
-            return [502, 'text/plain; charset=utf-8', ('pic fetch error: %s' % e).encode()]
+        content = b''; last = None
+        for _ in range(3):
+            try:
+                req = urllib.request.Request(url, headers={
+                    'User-Agent': UA, 'Referer': 'https://huangguoai.com/'})
+                with urllib.request.urlopen(req, timeout=8, context=_SSL) as r:
+                    content = r.read()
+                break
+            except Exception as e:
+                last = e
+                partial = getattr(e, 'partial', b'') or b''
+                if len(partial) > len(content):
+                    content = partial
+        if not content:
+            return [502, 'text/plain; charset=utf-8', ('pic fetch error: %s' % last).encode()]
         if content[:2] == b'\xff\xd8' or content[:4] == b'\x89PNG':
             return [200, 'image/jpeg', content]
         try:

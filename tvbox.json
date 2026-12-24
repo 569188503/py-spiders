@@ -226,10 +226,10 @@
       "filterable": 1
     },
     {
-      "key": "huangguoai20261224",
+      "key": "huangguoai20261224b",
       "name": "[短剧] 黄果AI",
       "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/黄果AI.py?v=20261224",
+      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/黄果AI.py?v=20261224b",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 1
