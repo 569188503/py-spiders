@@ -3,7 +3,8 @@
 # 妻友社区 TVBox 爬虫 (py) v2
 # 接口: qy2api.xyz /api/app (guest 登录 + media/home + media/play + 签名 m3u8)
 # 封面: TVBox 本地代理解密 (原站图前 100 字节 XOR 加密); 取不到代理时退回用户自建 Worker 直链
-# 搜索: 暂无公开搜索接口, 对推荐前 3 页做本地关键词过滤
+# 搜索: /api/app/search/details 真搜索 (mediaType 1+2 合并去重, 学蝴蝶妻友插件)
+# 详情: 相关推荐 (recommendGather/标签/同分类/短视频推荐) + 付费标注; 播放现取 media/play
 import base64
 import http.client
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -292,6 +293,18 @@ def _sniff_image_mime(data):
     return "application/octet-stream"
 
 
+def _pay_text(value):
+    try:
+        t = int(value)
+    except (TypeError, ValueError):
+        return ""
+    if t == 1:
+        return "VIP"
+    if t == 2:
+        return "付费"
+    return "免费"
+
+
 def _diagnostic(message):
     return {"list": [{"vod_id": "diagnostic", "vod_name": "妻友 配置/协议诊断", "vod_pic": "", "vod_remarks": message}]}
 
@@ -371,7 +384,7 @@ class Spider(_BaseSpider):
             return _diagnostic(self._public_error(error))
 
     def detailContent(self, ids):
-        self._begin(12)
+        self._begin(18)
         vid = str(ids[0] if isinstance(ids, (list, tuple)) else ids)
         if not re.fullmatch(r"\d+", vid):
             return _diagnostic("无效影片 ID")
@@ -380,65 +393,129 @@ class Spider(_BaseSpider):
             info = data.get("mediaInfo") or {}
             if not info:
                 return _diagnostic("详情无返回")
-            video_url = str(info.get("videoUrl") or "")
-            if not video_url:
+            if not str(info.get("videoUrl") or ""):
                 return _diagnostic("该视频暂无播放地址")
             vod = self._summary(dict(info, id=vid))
+            # 选集只存影片 id, 点播时 playerContent 现取 media/play 签名 (防直链过期)
+            play_from = "妻友"
+            play_url = "正片$" + vid
+            related = self._related(info, data, vid)
+            if related:
+                eps = []
+                for it in related:
+                    name = re.sub(r"[$#\r\n]", " ", str(it.get("title") or it.get("name") or it.get("id"))).strip()[:40] or str(it.get("id"))
+                    eps.append(name + "$" + str(it.get("id")))
+                play_from += "$$$相关推荐"
+                play_url += "$$$" + "#".join(eps)
             vod.update({
                 "vod_year": "",
                 "vod_area": "",
                 "vod_actor": "",
                 "vod_director": "",
-                "vod_content": str(info.get("title") or ""),
-                "vod_play_from": "妻友",
-                "vod_play_url": "播放$" + video_url,
+                "vod_content": str(info.get("desc") or info.get("title") or ""),
+                "vod_play_from": play_from,
+                "vod_play_url": play_url,
             })
             return {"list": [vod]}
         except Exception as error:
             return _diagnostic(self._public_error(error))
 
+    def _related(self, media, data, current_id):
+        # 学蝴蝶妻友: recommendGather -> 标签 -> 同分类 -> 短视频推荐, 首个非空即用, 上限18
+        attempts = []
+        gather = (data or {}).get("recommendGather")
+        gitems = gather if isinstance(gather, list) else ((gather.get("mediaList") or gather.get("list") or []) if isinstance(gather, dict) else [])
+        if gitems:
+            attempts.append((None, gitems))
+        tags = []
+        for key in ("tagInfoList", "topics"):
+            if isinstance(media.get(key), list):
+                tags += media[key]
+        for tag in tags:
+            tag_id = str(tag.get("id") or tag.get("tagId") or "") if isinstance(tag, dict) else ""
+            if tag_id.isdigit():
+                attempts.append((("/api/app/media/tag/details",
+                    {"contentType": int(media.get("contentType") or 1), "sort": 1, "id": int(tag_id), "pageNum": 1, "pageSize": 18}), None))
+                break
+        cat = media.get("categoryId")
+        if str(cat or "").isdigit() and int(cat):
+            attempts.append((("/api/app/media/home", {"id": int(cat), "sort": 1, "pageNum": 1, "pageSize": 18}), None))
+        attempts.append((("/api/app/media/short/recommend", {"pageNum": 1, "pageSize": 18, "type": None}), None))
+        seen, result = set(), []
+        for req, items in attempts:
+            if items is None:
+                if self._remain() < 4:
+                    break
+                try:
+                    items = self._api(req[0], "POST", req[1]).get("mediaList") or []
+                except Exception:
+                    items = []
+            for it in items or []:
+                iid = str(it.get("id") or it.get("vId") or it.get("videoId") or "")
+                if not iid or iid == str(current_id) or iid in seen:
+                    continue
+                seen.add(iid)
+                result.append(dict(it, id=iid))
+                if len(result) >= 18:
+                    return result
+            if result:
+                return result
+        return result
+
     def searchContent(self, key, quick=False, pg=1):
-        self._begin(13)
+        self._begin(15)
         keyword = str(key or "").strip()
+        page = max(1, int(pg or 1))
         if not keyword:
             return {"list": [], "page": 1, "pagecount": 1, "limit": 0, "total": 0}
-        try:
-            # 暂无公开搜索接口: 对推荐列表前 3 页 (60 条) 做本地关键词过滤
-            # 中文标题常用简称 (如 "淫妻" 不含 "妻子" 二字), 关键词匹配不到整词时
-            # 退而求其次匹配关键词首字, 避免搜不到内容
-            kw = keyword.lower()
-            first_ch = kw[0] if kw else ""
-            matched = []
-            seen = set()
-            for page in (1, 2, 3):
-                data = self._api("/api/app/media/home", "POST", {"id": 342081, "sort": 0, "pageNum": page, "pageSize": 20})
+        # 真搜索 (学蝴蝶妻友): mediaType 1 视频 + 2 图文, 合并去重; 单类失败不影响另一类
+        all_items, has_more, last_error = [], False, None
+        for media_type in (1, 2):
+            try:
+                data = self._api("/api/app/search/details", "POST",
+                    {"content": keyword, "mediaType": media_type, "sort": 0, "pageNum": page, "pageSize": 20})
                 items = data.get("mediaList") or []
-                for it in items:
-                    vid = str(it.get("id") or "")
-                    if vid in seen:
-                        continue
-                    seen.add(vid)
-                    title = str(it.get("title") or "").lower()
-                    if kw in title or (len(kw) >= 2 and first_ch and first_ch in title):
-                        matched.append(it)
-                        if len(matched) >= 20:
-                            break
-                if len(matched) >= 20 or not items:
-                    break
-            if not matched:
-                return _diagnostic("未找到「%s」：搜索只扫推荐前3页，换词或稍后重试" % keyword)
-            return {"list": [self._summary(it) for it in matched], "page": 1, "pagecount": 1, "limit": len(matched), "total": len(matched)}
-        except Exception as error:
-            return _diagnostic(self._public_error(error))
+                if len(items) >= 20:
+                    has_more = True
+                all_items += items
+            except Exception as error:
+                last_error = error
+        seen, matched = set(), []
+        for it in all_items:
+            iid = str(it.get("id") or it.get("vId") or it.get("videoId") or "")
+            if not iid or iid in seen:
+                continue
+            seen.add(iid)
+            matched.append(dict(it, id=iid))
+        if not matched:
+            if last_error is not None and page <= 1:
+                return _diagnostic(self._public_error(last_error))
+            if page > 1:
+                return {"list": [], "page": page, "pagecount": page, "limit": 0, "total": 0}
+            return _diagnostic("未找到「%s」相关内容" % keyword)
+        return {"list": [self._summary(it) for it in matched], "page": page,
+                "pagecount": page + (1 if has_more else 0), "limit": len(matched), "total": len(matched)}
 
     def playerContent(self, flag, id, vipFlags=None):
-        self._begin(12)
-        video_url = urllib.parse.unquote(str(id or "")).strip()
-        if not video_url or not re.fullmatch(r"[A-Za-z0-9_\-/]+\.m3u8", video_url):
-            return {"parse": 1, "url": "", "header": {}, "msg": "无效播放地址"}
+        self._begin(15)
+        raw = urllib.parse.unquote(str(id or "")).strip()
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+            "Referer": PWA_REFERER,
+            "Origin": PWA_REFERER.rstrip("/"),
+        }
         try:
-            signed = self._build_m3u8(video_url)
-            return {"parse": 0, "url": signed, "header": {"Referer": PWA_REFERER}}
+            if re.fullmatch(r"\d+", raw):
+                # 播放现取 (学蝴蝶妻友): 重新拉 media/play 拿最新 videoUrl 再签名
+                data = self._api("/api/app/media/play", "POST", {"id": int(raw), "isCollet": False})
+                video_url = str((data.get("mediaInfo") or {}).get("videoUrl") or "")
+                if not video_url:
+                    return {"parse": 1, "url": "", "header": {}, "msg": "该视频暂无播放地址"}
+            elif re.fullmatch(r"[A-Za-z0-9_\-/]+\.m3u8", raw):
+                video_url = raw  # 旧收藏兼容: 选集里存的是 m3u8 路径
+            else:
+                return {"parse": 1, "url": "", "header": {}, "msg": "无效播放地址"}
+            return {"parse": 0, "url": self._build_m3u8(video_url), "header": headers}
         except Exception as error:
             return {"parse": 1, "url": "", "header": {}, "msg": self._public_error(error)}
 
@@ -687,7 +764,7 @@ class Spider(_BaseSpider):
                 pic = proxy_base + "&do=py&type=qiyou_cover&url=" + urllib.parse.quote(cover, safe="") + "&f=cover.jpg"
             else:
                 pic = IMG_WORKER + cover
-        remarks = [part for part in (_dur(item.get("playTime")), _views(item.get("watchTimes"))) if part]
+        remarks = [part for part in (_dur(item.get("playTime")), _views(item.get("watchTimes")), _pay_text(item.get("payType"))) if part]
         return {"vod_id": vid, "vod_name": title, "vod_pic": pic, "vod_remarks": " · ".join(remarks)}
 
     @staticmethod

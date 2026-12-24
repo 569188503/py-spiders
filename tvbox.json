@@ -1,347 +1,347 @@
 {
-  "sites": [
-    {
-      "key": "hongguo",
-      "name": "[短剧] 红果短剧",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/纯净/短剧/红果短剧_TVBox_修复版.py?v=20261223c",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "guazi",
-      "name": "[综合] 瓜子影视",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/纯净/影视/瓜子影视_TVBox.py?v=20261223b",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "s01",
-      "name": "[综合] 花都影视",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/花都影视.py",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "s02",
-      "name": "[综合] 黄色仓库",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/黄色仓库.py",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "s06",
-      "name": "[短剧] 黄果短剧",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/黄果短剧.py?v=20261223c",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "s10",
-      "name": "[吃瓜] 黑料不打烊",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/黑料不打烊.py?v=20261223c",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "s42",
-      "name": "[AV] 8X8X",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/8X8X.py?v=20261223c",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "s50",
-      "name": "[综合] 妻友",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/妻友.py",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "91jav",
-      "name": "[AV] 91JAV",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/91JAV最终版.py?v=20261223c",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "one",
-      "name": "[综合] 一个ONE",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/一个ONE.py",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "wanwu",
-      "name": "[AV] 玩物社区",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/玩物社区.py?v=20261223c",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "51chigua",
-      "name": "[吃瓜] 51吃瓜",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/51吃瓜.py?v=20261223c",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "s51aw20261224c",
-      "name": "[吃瓜] 51暗网",
-      "type": 3,
-      "api": "https://gh-proxy.org/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/51暗网.py?v=20261224c",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "sise",
-      "name": "[综合] 四色",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/四色.py?v=20261224e",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "getav",
-      "name": "[AV] GetAV",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/GetAV.py?v=20261223c",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "404",
-      "name": "[综合] 404",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/404.py?v=20261223c",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "rstar",
-      "name": "[吃瓜] R星精选",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/R星精选.py?v=20261223c",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "sht",
-      "name": "[AV] 色花堂",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/色花堂-18sht.py",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "18avby",
-      "name": "[AV] 18av搬运",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/18av搬运.py?v=20261223c",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "missav",
-      "name": "[AV] MissAV",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/MissAV.py?v=20261223c",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "tangxin",
-      "name": "[AV] 糖心Vlog",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/糖心Vlog.py",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "抖阴",
-      "name": "[AV] 抖阴",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/抖阴.py?v=20261223c",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "每日大赛",
-      "name": "[吃瓜] 每日大赛",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/每日大赛.py?v=20261223c",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "海角社区",
-      "name": "[吃瓜] 海角社区",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/海角社区.py?v=20261223c",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "真果鉴",
-      "name": "[短剧] 真果鉴",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/真果鉴.py?v=20261223d",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "huangguoai20261224b",
-      "name": "[短剧] 黄果AI",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/黄果AI.py?v=20261224b",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "高考模拟",
-      "name": "[吃瓜] 高考模拟",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/高考模拟.py?v=20261223c",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "男人本色",
-      "name": "[综合] 男人本色",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/男人本色.py",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "溏心次元",
-      "name": "[AV] 溏心次元",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/溏心次元.py?v=20261223c",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "麻豆社",
-      "name": "[AV] 麻豆社",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/麻豆社.py",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "Pandalive直播",
-      "name": "[直播] Pandalive直播",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/Pandalive直播.py?v=20261223c",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "supjav",
-      "name": "[AV] SupJav",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/SupJav.py?v=20261223c",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "pfphkw",
-      "name": "[AV] pfphkw",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/pfphkw.py?v=20261223d",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "橙果短剧",
-      "name": "[短剧] 橙果短剧",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/纯净/短剧/橙果短剧.py?v=20261223d",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "twixive",
-      "name": "[综合] TwiXive",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/TwiXive.py?v=20261224",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "juhe20261224h",
-      "name": "[直播] 聚合直播",
-      "type": 3,
-      "api": "https://gh-proxy.org/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/聚合直播.py?v=20261224h",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "lissavcn",
-      "name": "[AV] LissAV国产区",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/LissAV国产区.py?v=20261224d",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "lissavjp",
-      "name": "[AV] LissAV日本区",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/LissAV日本区.py?v=20261224d",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    }
-  ],
-  "lives": []
+ "sites": [
+  {
+   "key": "hongguo",
+   "name": "[短剧] 红果短剧",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/纯净/短剧/红果短剧_TVBox_修复版.py?v=20261223c",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "guazi",
+   "name": "[综合] 瓜子影视",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/纯净/影视/瓜子影视_TVBox.py?v=20261223b",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "s01",
+   "name": "[综合] 花都影视",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/花都影视.py",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "s02",
+   "name": "[综合] 黄色仓库",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/黄色仓库.py",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "s06",
+   "name": "[短剧] 黄果短剧",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/黄果短剧.py?v=20261223c",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "s10",
+   "name": "[吃瓜] 黑料不打烊",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/黑料不打烊.py?v=20261223c",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "s42",
+   "name": "[AV] 8X8X",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/8X8X.py?v=20261223c",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "s50",
+   "name": "[综合] 妻友",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/妻友.py?v=20261224q",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "91jav",
+   "name": "[AV] 91JAV",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/91JAV最终版.py?v=20261223c",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "one",
+   "name": "[综合] 一个ONE",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/一个ONE.py",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "wanwu",
+   "name": "[AV] 玩物社区",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/玩物社区.py?v=20261223c",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "51chigua",
+   "name": "[吃瓜] 51吃瓜",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/51吃瓜.py?v=20261223c",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "s51aw20261224c",
+   "name": "[吃瓜] 51暗网",
+   "type": 3,
+   "api": "https://gh-proxy.org/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/51暗网.py?v=20261224c",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "sise",
+   "name": "[综合] 四色",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/四色.py?v=20261224e",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "getav",
+   "name": "[AV] GetAV",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/GetAV.py?v=20261223c",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "404",
+   "name": "[综合] 404",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/404.py?v=20261223c",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "rstar",
+   "name": "[吃瓜] R星精选",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/R星精选.py?v=20261223c",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "sht",
+   "name": "[AV] 色花堂",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/色花堂-18sht.py",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "18avby",
+   "name": "[AV] 18av搬运",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/18av搬运.py?v=20261223c",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "missav",
+   "name": "[AV] MissAV",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/MissAV.py?v=20261223c",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "tangxin",
+   "name": "[AV] 糖心Vlog",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/糖心Vlog.py",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "抖阴",
+   "name": "[AV] 抖阴",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/抖阴.py?v=20261223c",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "每日大赛",
+   "name": "[吃瓜] 每日大赛",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/每日大赛.py?v=20261223c",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "海角社区",
+   "name": "[吃瓜] 海角社区",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/海角社区.py?v=20261223c",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "真果鉴",
+   "name": "[短剧] 真果鉴",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/真果鉴.py?v=20261223d",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "huangguoai20261224b",
+   "name": "[短剧] 黄果AI",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/黄果AI.py?v=20261224b",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "高考模拟",
+   "name": "[吃瓜] 高考模拟",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/高考模拟.py?v=20261223c",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "男人本色",
+   "name": "[综合] 男人本色",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/男人本色.py",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "溏心次元",
+   "name": "[AV] 溏心次元",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/溏心次元.py?v=20261223c",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "麻豆社",
+   "name": "[AV] 麻豆社",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/麻豆社.py",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "Pandalive直播",
+   "name": "[直播] Pandalive直播",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/Pandalive直播.py?v=20261223c",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "supjav",
+   "name": "[AV] SupJav",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/SupJav.py?v=20261223c",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "pfphkw",
+   "name": "[AV] pfphkw",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/pfphkw.py?v=20261223d",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "橙果短剧",
+   "name": "[短剧] 橙果短剧",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/纯净/短剧/橙果短剧.py?v=20261223d",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "twixive",
+   "name": "[综合] TwiXive",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/TwiXive.py?v=20261224",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "juhe20261224h",
+   "name": "[直播] 聚合直播",
+   "type": 3,
+   "api": "https://gh-proxy.org/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/聚合直播.py?v=20261224h",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "lissavcn",
+   "name": "[AV] LissAV国产区",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/LissAV国产区.py?v=20261224d",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  },
+  {
+   "key": "lissavjp",
+   "name": "[AV] LissAV日本区",
+   "type": 3,
+   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/LissAV日本区.py?v=20261224d",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1
+  }
+ ],
+ "lives": []
 }
