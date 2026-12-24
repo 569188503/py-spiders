@@ -28,9 +28,15 @@ IMG_HOST = 'https://4simg.yidi.la'
 _IMG_HOSTS = ['https://4simg.yidi.la', 'https://4sbase64.dt188.site']
 # 自动挡：2026-12-22 实测域名已轮换到 .cc（v4j0e.cc 首页 200 + 150 video-item，
 # d2o9s.cc 首页可达但偶发截断）；旧 .top 多已断连/跳转，保留作发现入口。
+# 2026-12-24 巡查实测：域名又轮换，旧候选全部 302 跳到新域名
+# www.x1c7v.cc / www.a6o2i.cc 的 /enter/index.html 入口页；新域名
+# /index/home.html 直达 200 + 150 video-item。旧版把入口页直接丢弃、
+# 不顺跳转发现新域名，分类全出诊断卡。现新域名排最前，且竞速时
+# 撞入口页会顺最终跳转域名重试同一业务路径（自动追新域名）。
 # 手机移动直连根因：旧版串行探 6 个域名（每只 10-20 秒）超时叠乘，壳超时杀进程=没内容。
 # 现改为并行竞速 + 总时限封顶 + init 不联网，活域名先到先用。
-_DOMAIN_CANDIDATES = ['https://www.v4j0e.cc', 'https://www.d2o9s.cc',
+_DOMAIN_CANDIDATES = ['https://www.x1c7v.cc', 'https://www.a6o2i.cc',
+                      'https://www.v4j0e.cc', 'https://www.d2o9s.cc',
                       'http://www.v4j0e.cc', 'http://www.d2o9s.cc',
                       'https://www.t9a3m.top', 'http://www.b5y0e.top',
                       'https://www.t5j3r.top', 'http://www.t9a3m.top']
@@ -192,6 +198,15 @@ def _race_fetch(path, hosts, deadline_secs=9, validate=None):
         if remain <= 0.5:
             return
         final_url, code, text = _http_get_final_url(h + path, timeout=min(6, remain))
+        # 域名轮换：旧域名跳到新域名入口页时，顺最终域名重试同一业务路径
+        if code == 200 and text and 'enter-content' in text and final_url:
+            parsed0 = urlparse(final_url)
+            if parsed0.netloc and parsed0.netloc not in h:
+                remain = deadline - time.time()
+                if remain > 0.5:
+                    new_host = f'{parsed0.scheme}://{parsed0.netloc}'
+                    final_url, code, text = _http_get_final_url(
+                        new_host + path, timeout=min(6, remain))
         if code == 200 and validate(text):
             parsed = urlparse(final_url or h)
             host = f'{parsed.scheme}://{parsed.netloc}' if parsed.netloc else h
