@@ -257,12 +257,13 @@ class Spider(_BaseSpider):
         }
 
     def homeContent(self, filter=False):
-        classes = [
-            {'type_name': '虎牙', 'type_id': 'huya'},
-            {'type_name': '斗鱼', 'type_id': 'douyu'},
-            {'type_name': 'B站', 'type_id': 'bili'},
-            {'type_name': '网易CC', 'type_id': 'wangyi'},
-        ]
+        # TVBox协议无真二级分类(筛选藏漏斗里)，小分类摊成平台后的标签页
+        classes = []
+        for _plat, _pname in (('huya','虎牙'),('douyu','斗鱼'),('bili','B站'),('wangyi','网易CC')):
+            classes.append({'type_name': _pname, 'type_id': _plat})
+            for _n, _v in self._subcats()[_plat]:
+                classes.append({'type_name': '%s·%s' % (_pname, _n),
+                                'type_id': '%s_sub@@%s' % (_plat, _v)})
         filters = {
             'huya': [{'key': 'cate', 'name': '小分类', 'value': [
                 {'n': '全部', 'v': ''}, {'n': '一起看', 'v': '2135'}, {'n': '英雄联盟', 'v': '1'},
@@ -336,12 +337,6 @@ class Spider(_BaseSpider):
                 vdata, pagecount = self.douyuContent(tid, pg, filter, extend, vdata)
         except Exception:
             vdata, pagecount = [], pg_num
-        if pg_num == 1 and str(tid) in ('huya','douyu','bili','wangyi') and not extend.get('cate'):
-            folders = [self.buildvod(vod_id=f"{tid}_sub@@{v}", vod_name='📂 ' + n,
-                                     vod_pic='', vod_remarks='小分类', vod_tag=1,
-                                     style={"type": "oval", "ratio": 1})
-                       for n, v in self._subcats()[str(tid)]]
-            vdata = folders + list(vdata or [])
         seen = set(); clean = []
         for c in vdata or []:
             vid = str(c.get('vod_id') or '')
