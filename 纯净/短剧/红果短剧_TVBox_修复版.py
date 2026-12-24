@@ -4316,6 +4316,151 @@ def _hg_pb_video_model(video_id):
     raise last_err
 
 
+# ===== 2026-12-24 海豚版通道（云6 lnltvxfi8m4t4bol 红果短剧海豚 v20261215）=====
+# 海豚播放只走 video_tab：明文 JSON 注册身份长期持久化（不轮换）+ 73932
+# params + Medusa v5 签名（signMobile 同 _hg_pb_sign），主机 b/lf；
+# 官网 fallback-play-info 兜底直链。咱们此前 ttEncrypt 身份频繁轮换 +
+# 多通道连打，身份/IP 被判空延长。ai 版照海豚：dolphin 首选。
+_HG_DOLPHIN_LOCK = threading.Lock()
+_HG_DOLPHIN_IDENTITY = None
+
+
+def _hg_dolphin_identity():
+    global _HG_DOLPHIN_IDENTITY
+    with _HG_DOLPHIN_LOCK:
+        if _HG_DOLPHIN_IDENTITY:
+            return dict(_HG_DOLPHIN_IDENTITY)
+    path = ""
+    try:
+        path = os.path.join(_hg_diag_dir() or "/sdcard/Download", "hg_dev_dolphin.json")
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if str(data.get("did") or "").isdigit() and str(data.get("iid") or "").isdigit():
+                ident = {"did": str(data["did"]), "iid": str(data["iid"]),
+                         "cdid": str(data.get("cdid") or "")}
+                with _HG_DOLPHIN_LOCK:
+                    _HG_DOLPHIN_IDENTITY = ident
+                return dict(ident)
+    except Exception:
+        pass
+    import uuid as _uuid
+    cdid = str(_uuid.uuid4())
+    header = {"display_name": "红果免费短剧", "aid": 8662, "app_version": "7.3.5.32",
+              "version_code": 73532, "manifest_version_code": 73532,
+              "update_version_code": 73532, "channel": "update_64",
+              "package": "com.phoenix.read", "app_language": "zh", "os": "Android",
+              "os_version": "16", "os_api": 36, "device_model": "25053RT47C",
+              "device_brand": "Redmi", "device_manufacturer": "Xiaomi",
+              "cpu_abi": "arm64-v8a", "density_dpi": 520, "display_density": "xxhdpi",
+              "resolution": "2772x1280", "language": "zh", "timezone": 8,
+              "access": "wifi", "openudid": os.urandom(8).hex(),
+              "clientudid": str(_uuid.uuid4()), "cdid": cdid, "region": "CN",
+              "tz_name": "Asia/Shanghai", "tz_offset": 28800, "sim_region": "cn",
+              "device_platform": "android", "not_request_sender": 0,
+              "is_system_app": 0, "sdk_flavor": "china", "rom": "OS2.0",
+              "rom_version": "BP2A.250605.031.A3"}
+    ident = None
+    try:
+        now = int(time.time() * 1000)
+        resp = requests.post(
+            "https://log.snssdk.com/service/2/device_register/?req_id=%s&_rticket=%d"
+            % (_uuid.uuid4(), now),
+            json={"magic_tag": "ss_app_log", "header": header, "_gen_time": now},
+            timeout=10, headers={
+                "User-Agent": "com.phoenix.read/73532 (Linux; U; Android 16; zh_CN; "
+                              "25053RT47C; Build/BP2A.250605.031.A3; "
+                              "Cronet/TTNetVersion:04657795 2026-01-23 "
+                              "QuicVersion:c67e9834 2025-09-08)",
+                "Accept": "application/json",
+                "Content-Type": "application/json; charset=utf-8"})
+        data = resp.json() if resp.status_code == 200 else {}
+        did = str(data.get("device_id_str") or data.get("device_id") or "")
+        iid = str(data.get("install_id_str") or data.get("install_id") or "")
+        if did.isdigit() and iid.isdigit() and did != "0" and iid != "0":
+            ident = {"did": did, "iid": iid, "cdid": cdid}
+    except Exception:
+        ident = None
+    if ident is None:
+        def _rid():
+            return str(random.randint(1, 9)) + "".join(
+                str(random.randint(0, 9)) for _ in range(17))
+        ident = {"did": _rid(), "iid": _rid(), "cdid": cdid}
+    try:
+        if path:
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(ident, fh)
+    except Exception:
+        pass
+    with _HG_DOLPHIN_LOCK:
+        _HG_DOLPHIN_IDENTITY = ident
+    _hg_diag("device", "dolphin-register", did=_hg_tail(ident["did"]))
+    return dict(ident)
+
+
+def _hg_dolphin_video_tab(vid):
+    dev = _hg_dolphin_identity()
+    values = dict(_HG_PROFILE_QUERY_BASE)
+    values.update({"iid": dev["iid"], "cdid": dev["cdid"], "device_id": dev["did"],
+                   "video_id": str(vid), "video_id_type": "0", "device_level": "1",
+                   "need_all_video_definition": "1", "need_mp4_align": "0",
+                   "use_os_player": "0", "video_platform": "1024", "source": "0",
+                   "from_video_id": ""})
+    last_err = None
+    for host in ("https://api5-normal-sinfonlineb.fqnovel.com",
+                 "https://api5-normal-lf.fqnovel.com"):
+        url, sig = _hg_pb_sign(host + "/reading/bookapi/video_tab/multi_video_model/v1/",
+                               values, None)
+        headers = {"User-Agent": APP_UA, "Accept-Language": "zh-CN,zh;q=0.9",
+                   "Accept": "application/json"}
+        headers.update(sig)
+        try:
+            resp = requests.get(url, headers=headers, timeout=10, allow_redirects=False)
+        except Exception as err:
+            last_err = err
+            continue
+        model = None
+        if resp.status_code == 200 and (resp.content or b"").strip():
+            try:
+                j = resp.json()
+            except Exception:
+                j = {}
+            if isinstance(j, Mapping) and str(j.get("Code", j.get("code", 0))) == "0":
+                model = _hg_pb_model_of(j.get("data"), vid, single=False)
+        if model and model.get("video_list"):
+            _hg_diag("sign", "hit", api="dolphinTab", sign="v5",
+                     host=urlparse(host).netloc)
+            return model
+        last_err = HongguoPluginError("dolphin video_tab 空响应 HTTP %s" % resp.status_code,
+                                      code="HG_E_SIGN_REJECTED")
+        _hg_diag("sign", "miss", api="dolphinTab", sign="v5",
+                 host=urlparse(host).netloc, code="HG_E_SIGN_REJECTED")
+    raise last_err or HongguoPluginError("dolphin video_tab 空响应",
+                                         code="HG_E_SIGN_REJECTED")
+
+
+def _hg_fallback_play_model(vid):
+    """官网 fallback-play-info 直链（海豚兜底）：真 mp4，构造 plain model。"""
+    resp = requests.post(
+        "https://hongguoduanju.com/api/video/protected/fallback-play-info",
+        json={"item_id": str(vid)}, timeout=15, headers={
+            "Content-Type": "application/json; charset=UTF-8", "User-Agent": UA,
+            "Referer": "https://hongguoduanju.com/", "Accept": "application/json"})
+    data = resp.json() if resp.status_code == 200 else {}
+    url = str(data.get("main_url") or data.get("backup_url") or "")
+    if not url.startswith("http"):
+        try:
+            url = base64.b64decode(url).decode("utf-8", "ignore")
+        except Exception:
+            url = ""
+    if not url.startswith("http"):
+        raise HongguoPluginError("fallback-play-info 无地址", code="HG_E_SIGN_REJECTED")
+    _hg_diag("sign", "hit", api="fallbackPlay", sign="none")
+    return {"_hg_fallback_plain": url,
+            "video_list": [{"main_url": url, "backup_url": url,
+                            "definition": "720p", "gear_des_key": "1:normal"}]}
+
+
 def _video_model_rotating(video_id: str, config: Mapping[str, Any]) -> dict[str, Any]:
     """按「签名 × 端点」组合取播放模型，带时间预算，每个组合的结果都进日志。
 
@@ -4329,42 +4474,36 @@ def _video_model_rotating(video_id: str, config: Mapping[str, Any]) -> dict[str,
     tried: list = []
     started = time.time()
     deadline = started + _VIDEO_MODEL_BUDGET
-    # 2026-12-24：先走现行 ttEncrypt 身份链路；旧组合只补两次收敛兜底，
-    # 空响应时连打会延长上游对身份/IP 的判空（见 hongguoTV issue #116）。
-    # 0) preload 无签名首选（现行最稳入口），空了再走 ttEncrypt 身份链。
+    # ai 版照海豚：dolphin video_tab 首选 -> preload 四主机 -> 官网 fallback 直链。
+    # 不再连打 currentApp/ttidentity/旧组合（判空延长主因）。
+    if time.time() >= _HG_PB_STATE.get("quiet_until", 0):
+        try:
+            return _hg_dolphin_video_tab(video_id)
+        except Exception as err:
+            last_err = err
+            tried.append("dolphinTab:%s" % _hg_err_code(err))
+            _hg_diag("sign", "miss", api="dolphinTab", sign="v5",
+                     code=_hg_err_code(err), ms=_hg_ms(started))
+    else:
+        tried.append("cooldown:%ds" % int(_HG_PB_STATE["quiet_until"] - time.time()))
     try:
         return _hg_preload_model(video_id)
     except Exception as err:
+        last_err = err
         tried.append("preload:%s" % _hg_err_code(err))
         _hg_diag("sign", "miss", api="preload", sign="none",
                  code=_hg_err_code(err), ms=_hg_ms(started))
-    # 上游现行冷却口径：签名通道空响应后 90 秒内只保留 preload，
-    # 不反复注册身份/连打签名接口（连打只会延长判空）。ah 版照此。
-    if time.time() < _HG_PB_STATE.get("quiet_until", 0):
-        tried.append("cooldown:%ds" % int(_HG_PB_STATE["quiet_until"] - time.time()))
-        _HG_PB_STATE["last_tried"] = ",".join(tried)
-        raise HongguoPluginError(
-            "上游取流判空冷却中，等约90秒再点（期间别连点）",
-            code="HG_E_SIGN_REJECTED")
     try:
-        return _hg_current_app_model(video_id)
-    except Exception as err:
-        tried.append("currentApp:%s" % _hg_err_code(err))
-        _hg_diag("sign", "miss", api="currentApp", sign="v5",
-                 code=_hg_err_code(err), ms=_hg_ms(started))
-    if time.time() - started > 12:
-        tried.append("ttidentity:budget")
-        _HG_PB_STATE["last_tried"] = ",".join(tried)
-        _HG_PB_STATE["quiet_until"] = time.time() + 90
-        raise HongguoPluginError("上游取流接口返回空响应（HTTP 200）",
-                                 code="HG_E_SIGN_REJECTED")
-    try:
-        return _hg_pb_video_model(video_id)
+        return _hg_fallback_play_model(video_id)
     except Exception as err:
         last_err = err
-        tried.append("ttidentity:%s" % _hg_err_code(err))
-        _hg_diag("sign", "miss", api="ttidentity", sign="ttidentity",
+        tried.append("fallbackPlay:%s" % _hg_err_code(err))
+        _hg_diag("sign", "miss", api="fallbackPlay", sign="none",
                  code=_hg_err_code(err), ms=_hg_ms(started))
+    _HG_PB_STATE["quiet_until"] = time.time() + 90
+    _HG_PB_STATE["last_tried"] = ",".join(tried)
+    raise last_err or HongguoPluginError("上游取流接口返回空响应（HTTP 200）",
+                                         code="HG_E_SIGN_REJECTED")
     signs = _sign_modes_ordered()
     endpoints = _ep_modes_ordered()
     combos = [(sign_mode, single) for sign_mode in signs for single in endpoints]
@@ -4489,6 +4628,14 @@ def _stream_session(video_id: str, config: Mapping[str, Any], quality: str = "10
         for _attempt in range(2):
             try:
                 model = _video_model_rotating(video_id, config)
+                if isinstance(model, Mapping) and model.get("_hg_fallback_plain"):
+                    # 官网 fallback 直链免 moov 校验直接交播放器（海豚同款）；
+                    # 沙箱/手机探活 CDN 失败不等于播放器连不上。
+                    sess = _PlainSession(str(model["_hg_fallback_plain"]), 0)
+                    sess.quality = quality
+                    with _STREAM_LOCK:
+                        _STREAM_STATE["sessions"][cache_key] = sess
+                    return sess
                 rows = _video_list_from_model(model)
                 key_seed = _key_seed_from_model(model) or ""
                 # 按模型里真实存在的档位排，按与用户所选档的接近程度降序，绝不跳档乱配。
