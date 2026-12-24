@@ -12,7 +12,9 @@
 /search/{kw}/{pg}/ 搜索, /video/{19位id}/ 详情 (span.title/og:image/
 span.people 观看数//tag/ 标签), 播放 data-url 相对路径 +
 data-cdnline 域名拼 https m3u8 (Range探活 #EXTM3U 真列表, AES-128
-切片走 cloudfront), 封面 data-original 无扩展名且 Content-Type 异常, 走 localProxy 出 cover.jpg; 播放 m3u8 密钥为相对 URI, 走 localProxy 重写清单/密钥/切片 (2026-12-24 手机报修)。
+切片走 cloudfront), 封面 data-original 无扩展名且 Content-Type 异常, 走 localProxy 出 cover.jpg; 播放直连优先 (清单/密钥/切片无头直连通、切片支持Range, ExoPlayer 自行解析相对密钥);
+专线混合: 清单/密钥走 localProxy 重试 (CDN 握手间歇超时), 切片直连 CloudFront
+流式播放; 整段代理缓冲 10-12MB 切片手机播不了。另留纯直连线 (2026-12-24)。
 约束: init零网络, 构造预初始化不调init不崩, home静态分类+list,
 13秒总时限多域名挨个试, 播放 header dict 带 Referer+UA,
 线路名汤头条专线, 未成年词过滤分类/标题/搜索, 空结果诊断卡。
@@ -409,18 +411,12 @@ class Spider(_Base):
             if t and t not in seen and not self._banned(t) and len(tags) < 12:
                 seen.add(t); tags.append(t)
         content = ' '.join(x for x in [views, '标签: ' + ' '.join(tags) if tags else ''] if x)
+        media = self._media(page)
+        play = ('正片$%s$$$正片$direct:%s' % (media, media)) if media else '正片$%s' % vid
         return {'list': [{'vod_id': vid, 'vod_name': title, 'vod_pic': self._pic(pic),
                 'vod_remarks': views, 'vod_content': content,
-                'vod_play_from': '汤头条专线', 'vod_play_url': '正片$%s' % vid}]}
-    def playerContent(self, flag, id, vipFlags):
-        m = re.search(r'/video/(\d+)/', str(id or '')) or re.match(r'^(\d+)$', str(id or '').strip())
-        if not m:
-            return {'parse': 0, 'url': '', 'header': {}}
-        vid = m.group(1)
-        try:
-            page, base = self._detail_page(vid, time.time() + 13)
-        except Exception:
-            return {'parse': 0, 'url': '', 'header': {}}
+                'vod_play_from': '汤头条专线$$$汤头条直连线', 'vod_play_url': play}]}
+    def _media(self, page):
         media = ''
         mu = re.search(r'data-url="([^"]+)"', page)
         if mu:
@@ -432,13 +428,32 @@ class Spider(_Base):
         if not media or '.m3u8' not in media:
             mm = re.search(r'https?://[^\s"\'<>]+\.m3u8[^\s"\'<>]*', page)
             media = html.unescape(mm.group(0)) if mm else ''
-        if not re.match(r'https://', media or '', re.I) or '.m3u8' not in media:
+        return media if re.match(r'https://', media or '', re.I) and '.m3u8' in media else ''
+    def playerContent(self, flag, id, vipFlags):
+        raw = str(id or '').strip()
+        use_proxy = not (raw.startswith('direct:') or '直连' in str(flag or ''))
+        if raw.startswith(('proxy:', 'direct:')): raw = raw.split(':', 1)[1]
+        media, base, vid = '', (self._base or BASES[0]), ''
+        if re.match(r'https://', raw, re.I) and '.m3u8' in raw:
+            media = raw  # 详情已现取, 零网络直出
+        else:
+            m = re.search(r'/video/(\d+)/', raw) or re.match(r'^(\d+)$', raw)
+            if not m:
+                return {'parse': 0, 'url': '', 'header': {}}
+            vid = m.group(1)
+            try:
+                page, base = self._detail_page(vid, time.time() + 13)
+            except Exception:
+                return {'parse': 0, 'url': '', 'header': {}}
+            media = self._media(page)
+        if not media:
             return {'parse': 0, 'url': '', 'header': {}}
-        header = {'Referer': '%s/video/%s/' % (base, vid), 'User-Agent': UA}
-        try: proxy = self.getProxyUrl()
-        except Exception: proxy = ''
-        if proxy:
-            return {'parse': 0, 'url': proxy + '&action=m3u8&url=' + quote_plus(media) + '&f=index.m3u8', 'header': header}
+        header = {'Referer': base + '/', 'User-Agent': UA}
+        if use_proxy:
+            try: proxy = self.getProxyUrl()
+            except Exception: proxy = ''
+            if proxy:
+                return {'parse': 0, 'url': proxy + '&action=m3u8&url=' + quote_plus(media) + '&f=index.m3u8', 'header': header}
         return {'parse': 0, 'url': media, 'header': header}
     # ---- misc ----
     def _fetch_bytes(self, url, timeout=10):
@@ -466,7 +481,7 @@ class Spider(_Base):
         url=unquote(str(param.get('url') or ''))
         if not re.match(r'^https?://',url):
             return [404,'text/plain; charset=utf-8',b'bad url']
-        try: content=self._fetch_bytes(url)
+        try: content=self._fetch_bytes(url, timeout=7 if action in ('m3u8','key','pic') else 15)
         except Exception as e:
             return [502,'text/plain; charset=utf-8',('fetch error: %s'%e).encode()]
         if action=='pic':
@@ -487,7 +502,7 @@ class Spider(_Base):
                 if 'URI="' in line:
                     line=re.sub(r'URI="([^"]+)"',lambda m:'URI="'+proxy+'&action=key&url='+quote_plus(urljoin(url,m.group(1)))+'&f=key.bin"',line)
                 elif line and not line.startswith('#'):
-                    line=proxy+'&action=seg&url='+quote_plus(urljoin(url,line.strip()))+'&f=seg.ts'
+                    line=urljoin(url,line.strip())  # 切片直连流式, 不整段代理
                 out.append(line)
             return [200,'application/vnd.apple.mpegurl',('\n'.join(out)+'\n').encode()]
         return [404,'text/plain; charset=utf-8',b'bad action']
