@@ -4,7 +4,7 @@
       "key": "hongguo",
       "name": "[短剧] 红果短剧",
       "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/纯净/短剧/红果短剧_TVBox_修复版.py?v=20261224ac",
+      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/纯净/短剧/红果短剧_TVBox_修复版.py?v=20261224ae",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 1
@@ -220,7 +220,7 @@
       "key": "真果鉴",
       "name": "[短剧] 真果鉴",
       "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/真果鉴.py?v=20261223d",
+      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/真果鉴.py?v=20261224a",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 1

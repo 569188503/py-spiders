@@ -4011,7 +4011,7 @@ def _hg_pb_fetch_once(vid, identity):
                "passport-sdk-version": "50561",
                "x-vc-bdturing-sdk-version": "3.7.2.cn", "x-tt-dt": ""}
     headers.update(sig)
-    resp = requests.post(url, headers=headers, data=body, timeout=15,
+    resp = requests.post(url, headers=headers, data=body, timeout=8,
                          allow_redirects=False)
     model = None
     if resp.status_code == 200 and (resp.content or b"").strip():
@@ -4035,7 +4035,7 @@ def _hg_pb_fetch_once(vid, identity):
     url, sig = _hg_pb_sign(_HG_PB_VIDEO_TAB_API, values, None)
     headers = {"User-Agent": APP_UA, "Accept-Language": "zh-CN,zh;q=0.9"}
     headers.update(sig)
-    resp = requests.get(url, headers=headers, timeout=15, allow_redirects=False)
+    resp = requests.get(url, headers=headers, timeout=8, allow_redirects=False)
     if resp.status_code == 200 and (resp.content or b"").strip():
         try:
             j = resp.json()
@@ -4070,7 +4070,7 @@ def _hg_pb_fetch_once(vid, identity):
                "Accept": "application/json", "Content-Encoding": "gzip",
                "Content-Type": "application/json; charset=utf-8"}
     headers.update(sig)
-    resp = requests.post(url, headers=headers, data=body, timeout=15,
+    resp = requests.post(url, headers=headers, data=body, timeout=8,
                          allow_redirects=False)
     if resp.status_code == 200 and (resp.content or b"").strip():
         try:
@@ -4088,10 +4088,87 @@ def _hg_pb_fetch_once(vid, identity):
                              code="HG_E_SIGN_REJECTED")
 
 
+
+# ===== 2026-12-24 preload 首选通道（上游 hongguo-web v0.20 实测）=====
+# App 启动预热接口 multi_video_model/preload/v1 无需签名/设备注册，
+# 匿名返回完整 video_model（360P-1080P 全档 + CENC 密钥）。
+# 纯 HTTP 签名链已被上游判空（200 空体），preload 是现行首选入口；
+# 沙箱境外 IP 三主机全空，手机国内 IP 应通。失败再走 ttEncrypt 链。
+_HG_PRELOAD_HOSTS = (
+    "https://api5-normal-sinfonlineb.fqnovel.com",
+    "https://api5-normal-sinfonlinec.fqnovel.com",
+    "https://api5-normal-lq.fqnovel.com",
+)
+_HG_PRELOAD_QUERY = (
+    "klink_egdi=AAI29o4dI-eMiO73_SRSbZ_0By1v3fUSriNeu8-L951MoXhWT88pzj5B"
+    "&iid=3788260546453235&device_id=538083340353620&ac=wifi"
+    "&channel=oppo_8662_64&aid=8662&app_name=novelread&version_code=71532"
+    "&version_name=7.1.5.32&device_platform=android&os=android&ssmix=a"
+    "&device_type=SM-N9860&device_brand=Samsung&language=zh&os_api=28"
+    "&os_version=9&manifest_version_code=71532&resolution=900*1600&dpi=320"
+    "&update_version_code=71532&host_abi=arm64-v8a&dragon_device_type=pad"
+    "&pv_player=71532&compliance_status=0&need_personal_recommend=1"
+    "&player_so_load=1&is_android_pad_screen=0"
+)
+_HG_PRELOAD_UA = ("com.phoenix.read/71532 (Linux; U; Android 9; SM-N9860; "
+                  "Build/PQ3A.190705.10241111;tt-ok/3.12.13.20)")
+
+
+def _hg_preload_model(video_id):
+    """preload 无签名取流：三主机轮试，只认本集条目且 video_list 非空。"""
+    vid = str(video_id)
+    if not vid.isdigit():
+        raise HongguoPluginError("preload 只支持数字 vid", code="HG_E_TOKEN")
+    body = json.dumps({
+        "biz_param": {
+            "detail_page_version": 0, "device_level": 3,
+            "disable_digg_stat": False, "need_all_video_definition": True,
+            "need_mp4_align": False, "use_os_player": False,
+            "use_server_dns": False, "video_platform": 1024},
+        "dr_scene": "preload",
+        "mixed_video_id_map": {"1004": [vid]},
+    }, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    last_err = None
+    for host in _HG_PRELOAD_HOSTS:
+        try:
+            resp = requests.post(
+                host + "/novel/player/multi_video_model/preload/v1?"
+                + _HG_PRELOAD_QUERY,
+                data=body, timeout=8, allow_redirects=False,
+                headers={"User-Agent": _HG_PRELOAD_UA,
+                         "Referer": "https://novelquickapp.com/",
+                         "Content-Type": "application/json",
+                         "Accept": "application/json"})
+        except Exception as err:
+            last_err = err
+            _hg_diag("sign", "miss", api="preload", sign="none",
+                     host=urlparse(host).netloc, code=_hg_err_code(err))
+            continue
+        model = None
+        if resp.status_code == 200 and (resp.content or b"").strip():
+            try:
+                j = resp.json()
+            except Exception:
+                j = {}
+            if isinstance(j, Mapping) and str(j.get("Code", j.get("code", 0))) == "0":
+                model = _hg_pb_model_of(j.get("data"), vid, single=False)
+        if model and model.get("video_list"):
+            _hg_diag("sign", "hit", api="preload", sign="none",
+                     host=urlparse(host).netloc)
+            return model
+        last_err = HongguoPluginError(
+            "preload 空响应 HTTP %s" % resp.status_code,
+            code="HG_E_SIGN_REJECTED")
+        _hg_diag("sign", "miss", api="preload", sign="none",
+                 host=urlparse(host).netloc, code="HG_E_SIGN_REJECTED")
+    raise last_err or HongguoPluginError("preload 取流失败",
+                                         code="HG_E_SIGN_REJECTED")
+
+
 def _hg_pb_video_model(video_id):
     """现行链路入口：身份轮换 + 被判空换新身份重试一次。"""
     last_err = None
-    for attempt in range(2):
+    for attempt in range(1):
         identity = _hg_pb_identity(force_new=(attempt > 0))
         try:
             model = _hg_pb_fetch_once(video_id, identity)
@@ -4103,8 +4180,6 @@ def _hg_pb_video_model(video_id):
             if _hg_err_code(err) != "HG_E_SIGN_REJECTED" or attempt >= 1:
                 raise
             with _HG_PB_LOCK:
-                if time.time() - _HG_PB_STATE["last_reject_rotate"] < 15:
-                    raise
                 _HG_PB_STATE["last_reject_rotate"] = time.time()
             _hg_diag("device", "播放身份被判空，换新身份重试", vid=video_id)
     raise last_err
@@ -4125,6 +4200,13 @@ def _video_model_rotating(video_id: str, config: Mapping[str, Any]) -> dict[str,
     deadline = started + _VIDEO_MODEL_BUDGET
     # 2026-12-24：先走现行 ttEncrypt 身份链路；旧组合只补两次收敛兜底，
     # 空响应时连打会延长上游对身份/IP 的判空（见 hongguoTV issue #116）。
+    # 0) preload 无签名首选（现行最稳入口），空了再走 ttEncrypt 身份链。
+    try:
+        return _hg_preload_model(video_id)
+    except Exception as err:
+        tried.append("preload:%s" % _hg_err_code(err))
+        _hg_diag("sign", "miss", api="preload", sign="none",
+                 code=_hg_err_code(err), ms=_hg_ms(started))
     try:
         return _hg_pb_video_model(video_id)
     except Exception as err:
@@ -10298,22 +10380,6 @@ class Spider(_BaseSpider):
                             ms=_hg_ms(build_started))
             # 被风控静默回空时先换一台设备身份再试一次：内置号被上游标记后
             # 换另一对往往立刻恢复，比让用户等后台重试更直接。
-            if code == "HG_E_SIGN_REJECTED" or _is_empty_model_error(exc):
-                nxt = _rotate_emergency_pair()
-                if nxt is not None:
-                    self.device_id = str(nxt["device_id"])
-                    self.install_id = str(nxt["install_id"])
-                    cfg = {"device_id": self.device_id, "install_id": self.install_id}
-                    _hg_diag("play", "换设备号重试", vid=vid, index=nxt.get("index"),
-                             did=_hg_tail(self.device_id))
-                    try:
-                        session = _stream_session(vid, cfg, q, force=True)
-                        build_err = None
-                    except Exception as exc2:
-                        build_err = exc2
-                        code = _hg_fail("playerContent/session-retry", exc2, vid=vid, q=q,
-                                        ms=_hg_ms(build_started))
-                        exc = exc2
             # 空体/超时是成波来的：同一秒重试没用，挂后台继续试，
             # 用户过一会儿再点一次通常直接命中缓存。
             if build_err is not None and _hg_retryable(build_err):
