@@ -361,15 +361,6 @@
    "filterable": 1
   },
   {
-   "key": "xingkong",
-   "name": "[综合] 星空中文影院",
-   "type": 3,
-   "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/星空中文影院.py?v=20261224r",
-   "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 1
-  },
-  {
    "key": "mogu",
    "name": "[综合] 蘑菇视频",
    "type": 3,
