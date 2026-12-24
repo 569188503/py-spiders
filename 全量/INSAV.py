@@ -10,7 +10,10 @@ encode_sign = md5(参数按key排序 k=v&...&SIGN_KEY) hex,
 AES key/SIGN_KEY/SUFFIX 照插件常量, IV = IV_BASE+SUFFIX;
 响应 {data:base64密文,suffix} 用 IV_BASE+响应suffix 解密得
 {code:1,data:...}; 头带 suffix/lang:en/Origin/Referer。
-分类照插件只有「免费放送」一类 (type=3, limit=20, last_page 翻页);
+分类: 免费放送 (type=3) + 标签分类 (type=3+tag_id, 只出免费可播;
+全站其余 private=2 需登录/VIP 播不了, 不拿来凑分类; 标签取免费池
+实测有内容的: 巨乳/人妻/乱交/熟女/颜射/出轨/痴女/潮吹/美乳,
+免费池轮换后某类暂时为空出诊断卡如实说明);
 搜索走 lists keyword, 只收 private==0; 详情 /video/info (vid);
 播放 /video/getVideoUrl 返回直链 (m3u8/mp4), header dict,
 线路名 INSAV专线。封面: 插件的 workers.dev 图床已 404 (error 1042), 实测真图床
@@ -42,7 +45,10 @@ AES_KEY = b'0XxdjmI55ZjjqQLO3nI7gGqrBP0Vz9jS'
 AES_IV_BASE = 'RWf23muavY'
 SIGN_KEY = 'NRkw0g3iJLDvw5tJ5PuVt5276z0SOuyL'
 SUFFIX = 'NWSdef'
-CATS = [('free', '免费放送')]
+CATS = [('free', '免费放送'), ('tag44', '巨乳'), ('tag107', '人妻'),
+        ('tag100', '乱交'), ('tag108', '熟女'), ('tag121', '颜射'),
+        ('tag75', '出轨'), ('tag119', '痴女'), ('tag125', '潮吹'),
+        ('tag89', '美乳')]
 BAN = ['萝莉', '未成年', '学生', '校园', '校服', '少女', '女学生',
        '女子高生', '女子校生', '女子○生', '女子〇生', 'jk', 'loli',
        'underage', 'school student', 'schoolgirl', 'teen']
@@ -288,7 +294,9 @@ class Spider(_Base):
     def _post(self, path, params, deadline):
         """插件 api(): 签名 + AES 信封 POST, 响应 AES 解密。失败重试3次。"""
         last = None
-        for _ in range(3):
+        for _try in range(6):
+            if _try:
+                time.sleep(0.4)
             left = deadline - time.time()
             if left <= 0.5:
                 break
@@ -435,18 +443,21 @@ class Spider(_Base):
             return {'list': self._diag(str(e))}
     def categoryContent(self, tid, pg, filter, extend):
         pg = int(pg or 1)
-        if str(tid or 'free') != 'free':
+        tid = str(tid or 'free')
+        params = {'type': '3', 'page': pg, 'limit': SIZE}
+        if tid.startswith('tag') and tid[3:].isdigit():
+            params['tag_id'] = int(tid[3:])
+        elif tid != 'free':
             return {'list': [], 'page': pg, 'pagecount': pg,
                     'limit': SIZE, 'total': 0}
         try:
-            lst, pages = self._list({'type': '3', 'page': pg, 'limit': SIZE},
-                                    time.time() + 13)
+            lst, pages = self._list(params, time.time() + 13)
         except Exception as e:
             self._err = str(e)
             return {'list': self._diag(str(e)) if pg == 1 else [],
                     'page': pg, 'pagecount': pg, 'limit': SIZE, 'total': 0}
         if not lst and pg == 1:
-            lst = self._diag('INSAV本页无内容')
+            lst = self._diag('该分类暂无免费视频(免费池轮换中)')
         return {'list': lst, 'page': pg, 'pagecount': pages,
                 'limit': SIZE, 'total': pages * SIZE}
     def searchContent(self, key, quick, pg='1'):
