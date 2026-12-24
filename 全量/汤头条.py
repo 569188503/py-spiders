@@ -1,7 +1,7 @@
 #!/usr/bin/python
 # -*- coding: utf-8 -*-
 """
-汤头条 (tangttiao.cc) TVBox py源 v20261224x
+汤头条 (tangttiao.cc) TVBox py源 v20261224y
 来源: 插件JS 汤头条.js (m.tangttiao.cc, 混淆) 逆向协议移植,
 另参考海阔流苏模板 csdown.js (旧 api host dpi4.tbrapi.org /pwa.php,
 与现站 HTML 结构不同, 本源按插件现行协议走 HTML 抠取)。
@@ -55,8 +55,16 @@ except Exception:
     class _Base: pass
 
 UA = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
-BASES = ['https://tangttiao.cc', 'http://tangttiao.cc',
-         'https://m.tangttiao.cc', 'https://www.tangttiao.cc']
+# 蝴蝶插件 v1.0.17 实扒: BASE=https://m.tangttiao.cc 单域名, host.http.request
+# 原生通道, timeout 20000, 头 UA+Accept+Accept-Language, 无 identity。
+# 手机插件有内容咱们没内容: 旧版主域优先+每通道5秒+13秒总时限, 首个域名
+# 三通道就吃满时限轮不到 m 子域; identity 不压缩截断更重。y版照插件:
+# m子域优先, 宿主fetch先行20秒, 头照插件, 列表总时限25秒。
+BASES = ['https://m.tangttiao.cc', 'https://tangttiao.cc',
+         'https://www.tangttiao.cc', 'http://tangttiao.cc']
+HDR = {'User-Agent': UA,
+       'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+       'Accept-Language': 'zh-CN,zh;q=0.9'}
 CDN_FALLBACK = 'https://fgds54gg.sxtmo.com'
 CDN_HOSTS = ['https://5fgvd.oshaeo.com', 'https://hn45r4e.oshaeo.com']
 BAN = ['萝莉', '未成年', '学生', '校园', '校服', '校花', '少女', '嫩妹',
@@ -219,44 +227,46 @@ class Spider(_Base):
     def destroy(self): return {}
     # ---- net ----
     def _host_raw(self, url, deadline, referer=''):
-        """宿主 fetch 通道 (壳的网络栈)。无宿主 fetch 时抛 AttributeError。"""
-        fetch = getattr(super(), 'fetch', None)
+        """宿主 fetch 通道 (壳的网络栈, 同蝴蝶 host.http.request)。"""
+        fetch = getattr(self, 'fetch', None)
+        if not callable(fetch):
+            try: fetch = getattr(super(), 'fetch', None)
+            except Exception: fetch = None
         if not callable(fetch):
             raise AttributeError('no host fetch')
         left = deadline - time.time()
         if left <= 0.5: raise TimeoutError('timeout')
-        hdr = {'User-Agent': UA, 'Accept-Language': 'zh-CN,zh;q=0.9'}
+        hdr = dict(HDR)
         if referer: hdr['Referer'] = referer
         try:
-            r = fetch(url, headers=hdr, timeout=max(1, min(5, left)))
+            r = fetch(url, headers=hdr, timeout=max(1, min(20, left)))
         except TypeError:
             r = fetch(url, headers=hdr)
         txt = getattr(r, 'text', None)
+        if callable(txt): txt = txt()
         if txt is None:
             content = getattr(r, 'content', None)
+            if callable(content): content = content()
             txt = content.decode('utf-8', 'ignore') if isinstance(content, (bytes, bytearray)) else str(r)
         if not txt: raise RuntimeError('empty response')
-        return txt, url
+        return txt, getattr(r, 'url', None) or url
     def _requests_raw(self, url, deadline, referer=''):
         import requests
         left = deadline - time.time()
         if left <= 0.5: raise TimeoutError('timeout')
-        hdr = {'User-Agent': UA, 'Accept-Language': 'zh-CN,zh;q=0.9'}
+        hdr = dict(HDR)
         if referer: hdr['Referer'] = referer
-        r = requests.get(url, headers=hdr, timeout=max(1, min(5, left)), verify=False)
+        r = requests.get(url, headers=hdr, timeout=max(1, min(20, left)), verify=False)
         txt = r.text or ''
         if not txt: raise RuntimeError('empty response')
         return txt, r.url
     def _raw(self, url, deadline, referer=''):
         left = deadline - time.time()
         if left <= 0.5: raise TimeoutError('timeout')
-        hdr = {'User-Agent': UA,
-               'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-               'Accept-Language': 'zh-CN,zh;q=0.9', 'Accept-Encoding': 'identity',
-               'Connection': 'close'}
+        hdr = dict(HDR)
         if referer: hdr['Referer'] = referer
         req = urllib.request.Request(url, headers=hdr, method='GET')
-        with urllib.request.urlopen(req, timeout=min(3, left), context=_SSL) as r:
+        with urllib.request.urlopen(req, timeout=min(20, left), context=_SSL) as r:
             # 分块读: 整读遇 IncompleteRead 会丢已到数据, 分块能保住截断前缀
             chunks = []
             while True:
@@ -286,7 +296,7 @@ class Spider(_Base):
         return txt.count('stui-vodlist__item') >= 4
     def _fetch(self, path, deadline=None):
         """多域名轮试, 共享总时限; 返回 (html, 实际base)。http主域优先。"""
-        deadline = deadline or (time.time() + 13)
+        deadline = deadline or (time.time() + 25)
         cache = getattr(self, '_page_cache', None)
         if cache is None:
             cache = self._page_cache = {}
@@ -294,19 +304,20 @@ class Spider(_Base):
         if hit and time.time() - hit[0] < 120:
             return hit[1], hit[2]
         bases = ([self._base] if self._base and self._base not in BASES else []) + list(BASES)
-        # 轮试顺序: 前两条 (http/https主域) 多试, m/www 跳https只垫后
-        order = bases + ['http://m.tangttiao.cc', 'http://www.tangttiao.cc'] + bases[:2]
+        # 照插件: 先宿主通道轮域名 (m子域第一), 再 requests, 再 urllib
+        attempts = [(b, 'host', self._host_raw) for b in bases] + \
+                   [(b, 'req', self._requests_raw) for b in bases] + \
+                   [(b, 'url', self._raw) for b in bases + ['http://m.tangttiao.cc']]
         last = None; partial = None; errs = []
-        for base in order:
+        for base, chan, fn in attempts:
             if time.time() > deadline - 0.5: break
             txt = final = None; chan_err = None
-            for chan, fn in (('host', self._host_raw), ('req', self._requests_raw),
-                             ('url', self._raw)):
+            if True:
                 if time.time() > deadline - 0.5: break
                 try:
                     txt, final = fn(base + path, deadline, base + '/')
                     if txt and len(txt) >= 500 and (self._usable(txt) or '</html>' in txt[-3000:]):
-                        break
+                        pass  # 落到下方处理; 不能break (会跳出attempts直接报错)
                     chan_err = RuntimeError('short/truncated %d' % len(txt or ''))
                     errs.append('%s/%s:%s' % (base.replace('://', ':'), chan, chan_err))
                     if txt and (partial is None or len(txt) > len(partial[0])):
@@ -370,7 +381,7 @@ class Spider(_Base):
     def _diag(self, msg):
         self._err = msg
         return [{'vod_id': 'diag:' + quote(msg, safe=''),
-                 'vod_name': '⚠[x版] ' + msg, 'vod_pic': '',
+                 'vod_name': '⚠[y版] ' + msg, 'vod_pic': '',
                  'vod_remarks': '点开看失败原因', 'vod_content': msg}]
     def _pic(self, pic):
         if not pic: return ''
@@ -420,7 +431,7 @@ class Spider(_Base):
         return mx
     def _list(self, path, pg):
         try:
-            page, base = self._fetch(path, time.time() + 13)
+            page, base = self._fetch(path, time.time() + 25)
         except Exception as e:
             self._err = str(e)
             return self._diag(str(e)), 1
@@ -471,7 +482,7 @@ class Spider(_Base):
         vid = str(ids[0] if ids else '')
         if vid.startswith('diag:') or vid == 'diag':
             msg = unquote(vid[5:]) if vid.startswith('diag:') else (getattr(self, '_err', '') or '列表取不到')
-            return {'list': [{'vod_id': 'diag', 'vod_name': '⚠[x版] 汤头条列表取不到',
+            return {'list': [{'vod_id': 'diag', 'vod_name': '⚠[y版] 汤头条列表取不到',
                     'vod_pic': '', 'vod_remarks': '诊断详情', 'vod_content': msg,
                     'vod_play_from': '汤头条专线', 'vod_play_url': '暂无播放地址$diag'}]}
         m = re.search(r'/video/(\d+)/', vid) or re.match(r'^(\d+)$', vid.strip())
@@ -482,7 +493,7 @@ class Spider(_Base):
                     'vod_content': '返回列表重新点一次',
                     'vod_play_from': '汤头条专线', 'vod_play_url': '暂无播放地址$diag'}]}
         try:
-            page, base = self._detail_page(vid, time.time() + 13)
+            page, base = self._detail_page(vid, time.time() + 25)
         except Exception as e:
             return {'list': [{'vod_id': vid, 'vod_name': '⚠ %s' % e, 'vod_pic': '',
                     'vod_remarks': '诊断', 'vod_content': str(e),
@@ -619,7 +630,7 @@ class Spider(_Base):
                 return {'parse': 0, 'url': '', 'header': {}}
             vid = mm.group(1)
             try:
-                page, base = self._detail_page(vid, time.time() + 13)
+                page, base = self._detail_page(vid, time.time() + 25)
             except Exception:
                 return {'parse': 1, 'url': base + '/video/%s/' % vid,
                         'header': {'User-Agent': UA, 'Referer': base + '/'}}
