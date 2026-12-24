@@ -3806,7 +3806,8 @@ _VIDEO_MODEL_MAX_TRIES = 2    # 最多打几次上游（旧版最多 30 次，�
 # 空响应同身份补 video_tab GET，再退 player/v1 gzip；同一身份成功 3 次主动
 # 轮换，被判空换新身份重试一次。请求收敛，不再 6 组合轮打。
 _HG_PB_LOCK = threading.Lock()
-_HG_PB_STATE = {"identity": None, "fetches": 0, "last_rotate": 0.0, "last_reject_rotate": 0.0}
+_HG_PB_STATE = {"identity": None, "fetches": 0, "last_rotate": 0.0, "last_reject_rotate": 0.0,
+                "quiet_until": 0.0, "last_tried": ""}
 _HG_PB_KDF_SALT = bytes.fromhex(
     "4dd4c2e6b83162090e52b3c7a6733ba41cb2462b829ab58a196b39db57177524"
     "f49baf7f08e8d68d26a72e37c1a95a2f1f05a51892aef2949732b62a38aadd58")
@@ -4131,6 +4132,7 @@ _HG_PRELOAD_HOSTS = (
     "https://api5-normal-sinfonlineb.fqnovel.com",
     "https://api5-normal-sinfonlinec.fqnovel.com",
     "https://api5-normal-lq.fqnovel.com",
+    "https://api5-normal-sinfonlinea.fqnovel.com",
 )
 _HG_PRELOAD_QUERY = (
     "klink_egdi=AAI29o4dI-eMiO73_SRSbZ_0By1v3fUSriNeu8-L951MoXhWT88pzj5B"
@@ -4188,8 +4190,9 @@ def _hg_preload_model(video_id):
                 "preload 空响应 HTTP %s" % resp.status_code, code="HG_E_SIGN_REJECTED")
             _hg_diag("sign", "miss", api="preload", sign="none",
                      host=urlparse(host).netloc, code="HG_E_SIGN_REJECTED")
-            # 空响应/风控是出口级判定，换主机重复打只会延长判空（上游同口径）。
-            break
+            # 上游现行实现三主机逐台试完（空响应 continue 换下一台）；
+            # 只试第一台就停是 ah 前的 bug：手机出口第一台空、其余台可能通。
+            continue
         except Exception as err:
             last_err = err
             _hg_diag("sign", "miss", api="preload", sign="none",
@@ -4335,6 +4338,14 @@ def _video_model_rotating(video_id: str, config: Mapping[str, Any]) -> dict[str,
         tried.append("preload:%s" % _hg_err_code(err))
         _hg_diag("sign", "miss", api="preload", sign="none",
                  code=_hg_err_code(err), ms=_hg_ms(started))
+    # 上游现行冷却口径：签名通道空响应后 90 秒内只保留 preload，
+    # 不反复注册身份/连打签名接口（连打只会延长判空）。ah 版照此。
+    if time.time() < _HG_PB_STATE.get("quiet_until", 0):
+        tried.append("cooldown:%ds" % int(_HG_PB_STATE["quiet_until"] - time.time()))
+        _HG_PB_STATE["last_tried"] = ",".join(tried)
+        raise HongguoPluginError(
+            "上游取流判空冷却中，等约90秒再点（期间别连点）",
+            code="HG_E_SIGN_REJECTED")
     try:
         return _hg_current_app_model(video_id)
     except Exception as err:
@@ -4344,6 +4355,7 @@ def _video_model_rotating(video_id: str, config: Mapping[str, Any]) -> dict[str,
     if time.time() - started > 12:
         tried.append("ttidentity:budget")
         _HG_PB_STATE["last_tried"] = ",".join(tried)
+        _HG_PB_STATE["quiet_until"] = time.time() + 90
         raise HongguoPluginError("上游取流接口返回空响应（HTTP 200）",
                                  code="HG_E_SIGN_REJECTED")
     try:
@@ -4389,6 +4401,7 @@ def _video_model_rotating(video_id: str, config: Mapping[str, Any]) -> dict[str,
         return model
     summary = "video_model 全部组合失败（%s）" % (",".join(tried) or "未发出请求")
     _HG_PB_STATE["last_tried"] = ",".join(tried)
+    _HG_PB_STATE["quiet_until"] = time.time() + 90
     fallback_err = HongguoPluginError(summary, code="HG_E_MODEL_EMPTY")
     _hg_fail(
         "video_model/all",
@@ -4405,8 +4418,8 @@ def _video_model_rotating(video_id: str, config: Mapping[str, Any]) -> dict[str,
 # 一旦拿到非空 JSON 就把会话放进缓存，用户再点一次立刻起播。
 _WARM_LOCK = threading.Lock()
 _WARM_ACTIVE: set = set()
-_WARM_WINDOW = 100.0
-_WARM_INTERVAL = 25.0
+_WARM_WINDOW = 200.0
+_WARM_INTERVAL = 95.0
 
 
 def _warm_burst(video_id: str, config: Mapping[str, Any], quality: str) -> None:
@@ -10594,12 +10607,15 @@ class Spider(_BaseSpider):
                 "header": {"User-Agent": MEDIA_UA},
             }
         # 回退：壳代理（保留壳自带的 do=py，不要覆盖 do）
+        # ah：会话已明确失败时不再交壳代理——播放器只会转圈且诊断 msg 被吞；
+        # 直接落到下面失败分支把通道诊断显示出来。
         proxy = ""
-        try:
-            if hasattr(self, "getProxyUrl"):
-                proxy = (self.getProxyUrl() or "").strip()
-        except Exception:
-            proxy = ""
+        if session is not None:
+            try:
+                if hasattr(self, "getProxyUrl"):
+                    proxy = (self.getProxyUrl() or "").strip()
+            except Exception:
+                proxy = ""
         if proxy:
             sep = "&" if "?" in proxy else "?"
             url = proxy + sep + urlencode(
