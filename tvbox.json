@@ -370,10 +370,10 @@
       "filterable": 1
     },
     {
-      "key": "tangtoutiao20261224aa",
+      "key": "tangtoutiao20261224ab",
       "name": "[吃瓜] 汤头条",
       "type": 3,
-      "api": "https://gh-proxy.org/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/汤头条.py?v=20261224aa",
+      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/汤头条.py?v=20261224ab",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 1

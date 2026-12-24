@@ -1,7 +1,7 @@
 #!/usr/bin/python
 # -*- coding: utf-8 -*-
 """
-汤头条 TVBox py源 v20261224aa (接口版)
+汤头条 TVBox py源 v20261224ab (接口版, 完整分类)
 2026-12-24 追到底: 网页版 m.tangttiao.cc 在 Cloudflare 后按客户端指纹拦
 python 栈, 手机 HTTP 466 空响应 (https/http 都拦, VPN 开也拦), 蝴蝶插件
 原生 OkHttp 不拦所以有内容, TVBox 壳 fetch 也是 python 救不了。
@@ -10,9 +10,12 @@ python 栈, 手机 HTTP 466 空响应 (https/http 都拦, VPN 开也拦), 蝴蝶
 响应 data 同法解密。http 主机实测完整 (https 高频 IncompleteRead 截断,
 只作兜底)。接口不走 CF 指纹, urllib 直通。
 2026-12-24 VM实测: recommend 10条/页, featuredzpc 制片厂30条,
-featured tabId 今日头条11/最新10/日韩1/欧美2/动漫CG12/经典三级4/韩国三级5
-各10-12条, MvList/style 子分类15条 (getStyle 共654子分类含大量重名,
-取常用子集), MvSearch/search 真搜索10条, MvDetail/detail 详情。
+featured tabId 今日头条11/最新10/日韩1/欧美2/动漫CG12/经典三级5/国产4
+(旧版tab4/tab5标反已纠正; list_original只回1条不用), 精选推荐list_feature,
+精选板块element/list_more, 合集compilation, 每日topic, 小视频smallVideoByTag。
+分类完整: getStyle 6大组654子分类全量平铺 (国产·原创式前缀防重名),
+剔未成年词分类后634个, 加顶部板块共660+分类。MvSearch/search真搜索。
+列表免费完整排前, 金币片排后并标金币N·试看; style/search一页30条。
 播放: 免费片 source_240 等为正片 m3u8 (bustvg.cn CDN, auth_key 签名,
 现取不缓存); 金币片接口只给 preview 试看清单 (实测3段约16秒),
 如实标试看(金币N)不冒充正片。封面 xafakw 图床 AES-128-CBC 加密字节,
@@ -48,16 +51,31 @@ BASE_PAYLOAD = {"system_oauth_type": "pwa",
                 "system_oauth_new_id": "", "system_version": "3.0.1",
                 "system_app_type": "", "system_build": "", "system_build_id": ""}
 BAN = ['萝莉', '未成年', '学生', '校园', '校服', '校花', '少女', '嫩妹',
-       '幼女', '儿童', '小学生', '初中', '高中', 'jk', 'loli', 'underage', 'teen']
-CATS = [('rec', '推荐'), ('zpc', '制片厂'), ('tab11', '今日头条'),
-        ('tab10', '最新'), ('tab1', '日韩'), ('tab2', '欧美'),
-        ('tab12', '动漫CG'), ('tab4', '经典三级'), ('tab5', '韩国三级'),
-        ('style1', '国产原创'), ('style11', '官方精选'), ('style232', '自拍'),
-        ('style247', '主播'), ('style473', '网红'), ('style590', '吃瓜'),
-        ('style595', '黑料福利'), ('style29', '素人'), ('style331', '国产AV'),
-        ('style330', '台湾AV'), ('style332', '抖音'), ('style334', 'JVID'),
-        ('style109', '日韩无码'), ('style314', '日本三级'),
-        ('style327', '香港三级'), ('style257', '动漫'), ('style261', 'H动画')]
+       '幼女', '儿童', '小学生', '初中', '高中', 'jk', 'loli', 'underage', 'teen', '正太']
+TOP_CATS = [('rec', '推荐'), ('zpc', '制片厂'), ('feature', '精选推荐'),
+        ('heji', '合集'), ('everyday', '每日'), ('tab11', '今日头条'),
+        ('tab10', '最新'), ('tab4', '国产'), ('tab1', '日韩'), ('tab2', '欧美'),
+        ('tab5', '经典三级'), ('tab12', '动漫CG'),
+        ('small_recommend', '小视频·推荐'), ('small_newest', '小视频·最新'),
+        ('small_hottest', '小视频·最热'), ('small_原创', '小视频·原创'),
+        ('small_自拍', '小视频·自拍'), ('small_诱惑女神', '小视频·诱惑女神'),
+        ('elem4', '精选·热门精品好片'), ('elem8', '精选·大神硬核抄底偷拍'),
+        ('elem7', '精选·真实家庭乱伦'), ('elem13', '精选·丰臀巨乳'),
+        ('elem2', '精选·绝美网黄福利'), ('elem3', '精选·次元女神'),
+        ('elem12', '精选·反差女神流出'), ('elem9', '精选·高颜值极品主播秀'),
+        ('elem10', '精选·户外激情野战'), ('elem11', '精选·极品母狗调教')]
+# getStyle完整分类树 (2026-12-24实测6大组654子分类, 剔未成年后634)
+STYLE_DATA = "国产:1=原创,2=后入,3=白浆,4=美腿,5=爆乳,6=双同,7=爆菊,8=颜射,9=三级,10=中出,11=官方精选,12=口爆,13=深喉,14=SM,15=巨乳,16=口交,17=翘臀,18=巨吊,20=潮吹,21=处女,22=自慰,23=内射,24=玩具,25=指交,28=菊射,29=素人,30=口技,31=吞精,72=有码,73=无码,74=女上位,75=按摩,76=舔阴,77=69,78=淫语,79=乳交,80=肛内中出,82=运动,83=性感的,84=宿醉,85=妄想,86=惡作劇,87=通奸偷情,88=劲舞,89=性騷擾,90=深喉口交,91=双龙入洞,92=乱伦,93=野外露出,94=约炮,95=3p,96=群p,97=换妻,98=打手枪,99=熟女,100=车震,101=中文字幕,102=制服,103=丝袜,104=空姐,105=护士,107=日语中字,189=处男,195=偷窥,232=自拍,235=清纯,238=模特,240=约拍,241=母狗,242=无套,243=内射,244=原创,245=野战,246=露出,247=主播,248=性奴,249=大奶,250=蕾丝,251=空姐,252=御姐,253=女仆,254=cosplay,255=白虎,330=台湾AV,331=国产AV,332=抖音,333=快手,334=JVID,337=火辣写真,338=asmr,339=耳骚,340=抖奶,341=美腿,343=约炮,344=修车,345=外围,346=招嫖,347=高潮,348=潮吹,351=人妖,352=潮喷,353=蕾丝,354=粉穴,355=变装,356=肛爆,357=卡瓦伊,358=毒龙,359=野外,360=颜射,361=约炮,362=兄贵,363=三人行,364=群交,365=狂欢,366=俱乐部,367=会所,369=道具,370=痴女,371=废男,372=淫妇,373=荡妇,374=美胴,375=直播,458=恋足癖,459=高潮,460=淫荡,461=人兽,463=猎奇,466=妓女,467=按摩女,469=户外,470=闺蜜,471=吞精,472=对白,473=网红,474=网友,475=挑逗,476=破处,477=狂插,478=同事,479=叫床,480=上司,482=黑人系列,483=多p,484=熟妇,485=轮奸,486=大屌,487=强迫,488=巨乳,489=乱伦系列,490=母子,491=父女,492=兄妹,493=姐弟,494=通奸,495=流出,496=网曝,497=泄露,498=破处系列,500=粉穴,501=处女,502=开苞,503=初夜,504=哭泣,505=处男,506=强迫,507=处女膜,508=情侣,509=扫街系列,510=暗访,511=小巷,512=城中村,514=妓女,515=嫖娼,516=寻花,517=红灯区,518=美容院,519=发廊,520=搭讪,521=会所系列,522=莞式,523=飞机场,524=口吹场,525=按摩,526=大保健,527=服务,528=洗浴,529=足疗,530=推油,531=全套,532=选妃,533=技师,534=挑逗,536=马尾,538=可爱,539=长筒袜,540=无毛,541=馒头穴,542=女神,543=萌白酱,544=萌汁,545=粉穴,546=清纯,547=嘟嘟脸,548=粉嫩,549=白虎,550=一线天,551=白浆,552=coser系列,553=角色扮演,554=动漫角色,555=游戏角色,556=童颜,557=巨乳,558=粉穴,559=漫展,560=二次元,561=援交,562=派对,563=剧情,564=夜场系列,565=ktv,566=酒吧,567=搭讪,568=艳舞,569=捡尸,570=厕所,571=灌酒,572=夜总会,573=抓奸系列,574=殴打,575=扒衣,576=耳光,577=酒店,578=居家,579=街头,580=宿舍,581=人妻出轨,582=丈夫出轨,583=欺凌,584=群殴,585=裸露,586=热门事件,587=泄露,588=娱乐圈,589=潜规则,590=吃瓜,591=富人圈,592=热门主播,593=热点事件,594=知名明星,595=黑料福利,596=制服系列,597=女仆装,598=护士装,599=ol制服,600=空姐装,601=旗袍,602=情趣,603=齐臀裙,604=调教系列,605=捆绑,606=女奴,607=男奴,608=抽打,609=鞭打,610=淫语,611=口塞,612=跳蛋,613=肉便器,614=打屁股,615=女王,616=直播系列,617=勾引,618=扣穴,619=做爱,620=喷水,621=道具自慰,622=淫语,624=少妇,625=户外系列,626=车震,627=搭讪,628=野战,629=诱惑,630=街射,631=剧情,632=抖音系列,633=热舞,634=变装,635=巨乳,636=抖奶,637=裸舞,638=漏点,639=性感,640=合集,641=翘臀,642=翘臀系列,643=包臀裙,644=后入,645=大屁股,646=健身,647=瑜伽,648=紧身裤,649=蜜桃臀,650=丁字裤,651=霸凌系列,652=殴打,654=耳光,655=欺凌,656=街头,657=宿舍,658=群殴,659=足控系列,660=丝足,661=玉足,662=舔脚,663=长腿,664=美脚,665=美腿,666=足交,667=人妖系列,668=妖艳,669=大屌,670=伪娘,671=自慰,672=肛交,673=3p,674=调教,675=网红,676=swag,19=肛交,234=辣妹,236=诱惑女神,368=强攻;日韩:32=SM,33=口交,34=肛交,35=吞精,36=素人,37=巨乳,38=翘臀,39=巨吊,40=处女,41=口技,42=素人,44=射颜,109=无码,110=女上位,111=按摩,112=舔阴,115=69,116=淫语,117=乳交,118=肛内中出,120=处男,121=运动,122=性感,123=宿醉,124=妄想,125=恶作剧,126=通奸偷情,127=跳舞,128=性骚扰,131=深喉口交,132=雙龍入洞,133=乱伦,134=野外露出,135=換妻,136=3p,137=群p,138=打手枪,139=车震,140=中文字幕,141=熟女,142=丝袜,143=护士,146=日語中字,190=自慰,191=菊射,192=有码,193=约炮,194=偷窥,198=空姐,199=颜射,201=制服,202=内射,205=玩具,213=狗奴,214=调教,215=情趣,216=潮喷,225=巨乳舔,226=通奸偷情,228=乱伦内射,314=三级片,350=BJ,376=呕吐,377=樱桃女孩,378=女同,379=按摩室,380=恶作剧,381=粗暴性爱,382=姐姐,383=痴汉,384=恋足癖,385=男同,386=科幻,387=温泉,388=家访,389=后宫,390=苗条,391=手淫,392=69,393=指法,394=脏话,395=女牛仔,396=足交,397=吹箫,398=早泄,399=寡妇,400=老师,401=教练,402=义母,403=健身服,405=侍应生,406=熟妇,407=角色扮演,408=内裤射击,409=兔女郎,410=女佣,411=迷你裙,413=高挑,414=荡妇,415=吞精,416=束缚,417=继母,418=性奴,449=感谢祭,450=可爱,451=中出,453=强插,454=强迫,455=秘书,456=家政妇,457=OL,464=猎奇,239=模特,349=主播;欧美:422=金发,431=双性恋,430=颜射,429=拳交,428=潮喷,427=胖女,426=女同,425=辣妈,424=拉丁裔,423=红发,432=中出,421=巨屌,420=乱伦,419=成熟,256=肥臀,224=偷窥,223=黑人,222=舔逼,221=勾引,441=继母,465=猎奇,462=人兽,448=服侍,447=派对,446=按摩,445=办公室,444=制服,443=战斗肌,442=姨母,220=打飞机,440=妹妹,439=姐姐,438=老师,437=教练,436=上司,435=健身房,434=性奴,433=保姆,149=偷情,158=乱伦,157=爆菊后入,156=乳交,155=淫语,154=脚交,153=拳交,152=指交,151=玩具,150=内射,159=野外露出,148=自慰,147=丰满,51=肛交,50=潮吹,49=深喉,48=吞精,47=老黑,46=印度裔,168=车震,219=偷情,218=捆绑,217=巨吊,211=后入,209=无码,208=无套,206=口交,170=中文字幕,169=假阳具,45=巨乳,167=虚拟现实,166=熟女,165=打手枪,164=雙龍入洞,163=角色扮演,162=換妻,161=群p,160=3p;经典三级:320=三级剧情,184=任达华,185=吴彦祖,186=成龙,187=黄秋生,188=粤语中字,229=小泽圆,230=王书麟,231=麦家琪,183=徐锦江,321=内地三级,322=日本三级,323=美国三级,324=泰国三级,325=韩国三级,326=台湾三级,327=香港三级,175=钟淑慧,53=叶玉卿,54=陈宝莲,55=李丽珍,56=邱淑贞,57=杨思敏,172=徐若瑄,173=叶子媚,174=陈雅伦,52=舒淇,176=吴雪雯,177=陈颖芝,178=钟甄,179=周宏,180=梁思敏,181=郑艳丽,182=邱月清;动漫CG:267=无码,277=动画,301=丝袜,288=貂蝉,289=SM,290=女帝,291=cosplay,292=插入,293=口交,294=足交,295=真人,296=国创,297=国产,299=女仆,300=人妻,286=巨乳,302=足控,303=OL,305=教师,306=绝对领域,307=傲娇,308=御姐,309=妹,310=百合,311=后宫,312=痴汉,335=人兽,336=触手怪,272=都市,258=韩漫,259=里番,260=H漫,261=H动画,262=hentai,263=制服,264=调教,265=恶堕,266=强奸,268=剧情,269=催眠,270=同人,271=奇幻,287=王者荣耀,273=3D,274=fate,275=fgo,276=日漫,278=日本,279=多P,280=美女,284=火影,285=雏田,257=动漫;其他:69=兽交,342=重口味,329=性知识,328=性教育科普,319=修车日记,318=把妹绝学,317=深夜综艺,316=AV解说,313=奸尸,71=呕吐,70=喝尿,58=性奴,68=（吃）排便,67=老少欢,66=尿澡,65=脚交,64=拳交,63=恋足,62=绿奴,61=恋物癖,60=女同,59=男同"
+def _style_cats():
+    cats = []
+    for group in STYLE_DATA.split(';'):
+        gname, _, rest = group.partition(':')
+        for item in rest.split(','):
+            sid, _, name = item.partition('=')
+            if sid and name:
+                cats.append(('style' + sid, gname + '·' + name))
+    return cats
+CATS = TOP_CATS + _style_cats()
 
 def _aes_build_sbox():
     sbox = [0] * 256
@@ -336,7 +354,7 @@ class Spider(_Base):
     def _diag(self, msg):
         self._err = msg
         return [{'vod_id': 'diag:' + quote(msg, safe=''),
-                 'vod_name': '⚠[aa版] ' + msg, 'vod_pic': '',
+                 'vod_name': '⚠[ab版] ' + msg, 'vod_pic': '',
                  'vod_remarks': '点开看失败原因', 'vod_content': msg}]
     def _pic_url(self, it):
         pic = ''
@@ -363,9 +381,11 @@ class Spider(_Base):
         try: coins = int(it.get('coins') or 0)
         except Exception: coins = 0
         if it.get('isfree') in (1, '1', True):
-            parts.append('免费')
+            parts.append('免费完整')
         elif coins:
             parts.append('金币%d·试看' % coins)
+        elif it.get('isfree') in (0, '0', False):
+            parts.append('试看')
         return ' '.join(parts)
     def _cards(self, lst):
         items, seen = [], set()
@@ -378,7 +398,11 @@ class Spider(_Base):
             seen.add(vid)
             items.append({'vod_id': vid, 'vod_name': title,
                           'vod_pic': self._pic_url(it),
-                          'vod_remarks': self._remark(it), 'vod_content': ''})
+                          'vod_remarks': self._remark(it), 'vod_content': '',
+                          '_free': 0 if (it.get('isfree') in (1, '1', True)
+                                         or not it.get('coins')) else 1})
+        # 免费完整优先, 金币试看排后 (同组保持站上顺序)
+        items.sort(key=lambda x: x.pop('_free'))
         return items
     def _list_api(self, path, payload, pg, expect):
         try:
@@ -386,7 +410,8 @@ class Spider(_Base):
         except Exception as e:
             if pg > 1: return [], pg
             return self._diag(str(e)), 1
-        lst = (out.get('data') or {}).get('list') if isinstance(out.get('data'), dict) else None
+        data = out.get('data')
+        lst = data.get('list') if isinstance(data, dict) else data
         items = self._cards(lst)
         if not items:
             if pg > 1: return [], pg
@@ -403,6 +428,27 @@ class Spider(_Base):
         lst, _ = self._list_api('/pwa.php/api/MvList/recommend',
                                 self._payload(page='1', _t='1'), 1, 10)
         return {'list': lst}
+    def _compilation_cards(self, pg):
+        try:
+            out = self._api('/pwa.php/api/compilation/list',
+                            self._payload(page=str(pg), sort='new'))
+        except Exception as e:
+            return (self._diag(str(e)), 1) if pg <= 1 else ([], pg)
+        lst = out.get('data') if isinstance(out.get('data'), list) else []
+        items = []
+        for it in lst:
+            if not isinstance(it, dict): continue
+            title = re.sub(r'\s+', ' ', html.unescape(str(it.get('title') or ''))).strip()
+            if not it.get('id') or not title or self._banned(title): continue
+            pic = str(it.get('image_url') or it.get('image') or '')
+            card = {'vod_id': 'comp:%s' % it['id'], 'vod_name': title,
+                    'vod_pic': self._pic_url({'thumb_cover_str': pic}),
+                    'vod_remarks': '合集·%s条' % (it.get('count') or '?'),
+                    'vod_content': str(it.get('date') or '')}
+            items.append(card)
+        if not items:
+            return (self._diag('汤头条合集本页无内容'), 1) if pg <= 1 else ([], pg)
+        return items, (999 if len(lst) >= 10 else pg)
     def categoryContent(self, tid, pg, filter, extend):
         pg = int(pg or 1); tid = str(tid or 'rec')
         if tid == 'rec':
@@ -411,13 +457,29 @@ class Spider(_Base):
         elif tid == 'zpc':
             lst, pages = self._list_api('/pwa.php/api/MvList/featuredzpc',
                                         self._payload(page=str(pg), _t='1'), pg, 30)
+        elif tid == 'feature':
+            lst, pages = self._list_api('/pwa.php/api/MvList/list_feature',
+                                        self._payload(page=pg, _t=1, system_token=None), pg, 30)
+        elif tid == 'heji':
+            lst, pages = self._compilation_cards(pg)
+        elif tid == 'everyday':
+            lst, pages = self._list_api('/pwa.php/api/topic/feature',
+                                        self._payload(page=str(pg)), pg, 3)
+        elif tid.startswith('small_'):
+            lst, pages = self._list_api('/pwa.php/api/MvList/smallVideoByTag',
+                                        self._payload(page=pg, size=10, limit=10,
+                                                      tag=tid[6:], system_token=''), pg, 10)
+        elif tid.startswith('elem') and tid[4:].isdigit():
+            lst, pages = self._list_api('/pwa.php/api/element/list_more',
+                                        self._payload(id=tid[4:], sort='new',
+                                                      page=str(pg)), pg, 30)
         elif tid.startswith('tab') and tid[3:].isdigit():
             lst, pages = self._list_api('/pwa.php/api/MvList/featured',
                                         self._payload(page=str(pg), tabId=tid[3:]), pg, 10)
         elif tid.startswith('style') and tid[5:].isdigit():
             lst, pages = self._list_api('/pwa.php/api/MvList/style',
-                                        self._payload(page=str(pg), size='15',
-                                                      id=tid[5:], orderBy='id'), pg, 15)
+                                        self._payload(page=str(pg), size='30',
+                                                      id=tid[5:], orderBy='id'), pg, 30)
         else:
             lst = self._diag('汤头条无此分类: %s' % tid) if pg <= 1 else []
             pages = pg
@@ -428,11 +490,11 @@ class Spider(_Base):
         key = re.sub(r'\s+', ' ', str(key or '')).strip()
         if not key or self._banned(key):
             return {'list': [], 'page': pg, 'pagecount': 1, 'limit': 10, 'total': 0}
-        payload = self._payload(page=pg, size=10, limit=10, keyword=key,
+        payload = self._payload(page=pg, size=30, limit=30, keyword=key,
                                 type='long', system_token='')
-        lst, pages = self._list_api('/pwa.php/api/MvSearch/search', payload, pg, 10)
+        lst, pages = self._list_api('/pwa.php/api/MvSearch/search', payload, pg, 30)
         return {'list': lst, 'page': pg, 'pagecount': pages,
-                'limit': 10, 'total': pages * 10}
+                'limit': 30, 'total': pages * 30}
     def _detail(self, vid):
         out = self._api('/pwa.php/api/MvDetail/detail', self._payload(id=str(vid)),
                         time.time() + 20)
@@ -440,13 +502,42 @@ class Spider(_Base):
         if not isinstance(det, dict) or not det.get('title'):
             raise RuntimeError('站点上找不到这部片了')
         return det
+    def _compilation_detail(self, cid):
+        try:
+            out = self._api('/pwa.php/api/compilation/mvlist',
+                            self._payload(limit='50', id=str(cid), page='1',
+                                          system_token=''), time.time() + 20)
+        except Exception as e:
+            return {'list': [{'vod_id': 'comp:' + cid, 'vod_name': '⚠ %s' % e,
+                    'vod_pic': '', 'vod_remarks': '诊断', 'vod_content': str(e),
+                    'vod_play_from': '汤头条专线', 'vod_play_url': '暂无播放地址$diag'}]}
+        lst = out.get('data') if isinstance(out.get('data'), list) else []
+        rows = []
+        for it in lst:
+            if not isinstance(it, dict) or not it.get('id'): continue
+            title = re.sub(r'[\s$#]+', ' ', html.unescape(str(it.get('title') or ''))).strip()
+            if not title or self._banned(title): continue
+            free = it.get('isfree') in (1, '1', True) or not it.get('coins')
+            try: coins = int(it.get('coins') or 0)
+            except Exception: coins = 0
+            label = ('免费完整·' if free else '试看金币%d·' % coins) + title[:24]
+            rows.append((0 if free else 1, '%s$%s' % (label, it['id'])))
+        rows.sort(key=lambda x: x[0])
+        eps = [r[1] for r in rows] or ['暂无播放地址$diag']
+        pic = self._pic_url(lst[0]) if lst else ''
+        return {'list': [{'vod_id': 'comp:' + cid, 'vod_name': '汤头条合集',
+                'vod_pic': pic, 'vod_remarks': '共%d条·免费完整排前' % len(rows),
+                'vod_content': '免费完整排前, 金币片为试看并已标注',
+                'vod_play_from': '汤头条专线', 'vod_play_url': '#'.join(eps)}]}
     def detailContent(self, ids):
         vid = str(ids[0] if ids else '')
         if vid.startswith('diag'):
             msg = unquote(vid[5:]) if vid.startswith('diag:') else (getattr(self, '_err', '') or '列表取不到')
-            return {'list': [{'vod_id': 'diag', 'vod_name': '⚠[aa版] 汤头条列表取不到',
+            return {'list': [{'vod_id': 'diag', 'vod_name': '⚠[ab版] 汤头条列表取不到',
                     'vod_pic': '', 'vod_remarks': '诊断详情', 'vod_content': msg,
                     'vod_play_from': '汤头条专线', 'vod_play_url': '暂无播放地址$diag'}]}
+        if vid.startswith('comp:') and vid[5:].isdigit():
+            return self._compilation_detail(vid[5:])
         if not vid.isdigit() or len(vid) > 12:
             return {'list': [{'vod_id': 'diag', 'vod_name': '⚠ 汤头条旧收藏已失效',
                     'vod_pic': '', 'vod_remarks': '诊断',
