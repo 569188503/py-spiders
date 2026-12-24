@@ -13,8 +13,12 @@
 span.people 观看数//tag/ 标签), 播放 data-url 相对路径 +
 data-cdnline 域名拼 https m3u8 (Range探活 #EXTM3U 真列表, AES-128
 切片走 cloudfront), 封面 data-original 无扩展名且 Content-Type 异常, 走 localProxy 出 cover.jpg; 播放直连优先 (清单/密钥/切片无头直连通、切片支持Range, ExoPlayer 自行解析相对密钥);
-专线混合: 清单/密钥走 localProxy 重试 (CDN 握手间歇超时), 切片直连 CloudFront
-流式播放; 整段代理缓冲 10-12MB 切片手机播不了。另留纯直连线 (2026-12-24)。
+2026-12-24 手机仍播不了换思路: 清单里切片是 CloudFront 域名 (移动可能拦/慢),
+实测同路径切片在站方两条 CDN 线路 (cdn_lines: 5fgvd/hn45r4e.oshaeo.com)
+都能取且 AES 解密 TS 同步字节正常。故专线/线路02: playerContent 先双线
+竞速取清单+密钥缓存, localProxy 秒出清单/密钥, 切片改写到站方 CDN 直连
+流式 (Range); 另留纯直连线与嗅探线 (parse:1 详情页, 壳 WebView 走站方
+cdnPickBest 自选线路)。整段代理缓冲 10-12MB 切片手机播不了, 不用。
 约束: init零网络, 构造预初始化不调init不崩, home静态分类+list,
 13秒总时限多域名挨个试, 播放 header dict 带 Referer+UA,
 线路名汤头条专线, 未成年词过滤分类/标题/搜索, 空结果诊断卡。
@@ -37,6 +41,7 @@ except Exception:
 UA = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
 BASES = ['https://tangttiao.cc', 'https://m.tangttiao.cc', 'https://www.tangttiao.cc']
 CDN_FALLBACK = 'https://fgds54gg.sxtmo.com'
+CDN_HOSTS = ['https://5fgvd.oshaeo.com', 'https://hn45r4e.oshaeo.com']
 BAN = ['萝莉', '未成年', '学生', '校园', '校服', '校花', '少女', '嫩妹',
        '幼女', '儿童', '小学生', '初中', '高中', 'jk', 'loli', 'underage', 'teen']
 SIZE = 20
@@ -182,6 +187,7 @@ _CAT_IDS = set(k for k, _ in CATS)
 class Spider(_Base):
     def __init__(self):
         self._base = ''; self._err = ''
+        self._pl_cache = {}; self._key_cache = b''
     def getName(self): return '汤头条'
     def init(self, extend=''):
         self._base = getattr(self, '_base', ''); self._err = ''
@@ -411,11 +417,23 @@ class Spider(_Base):
             if t and t not in seen and not self._banned(t) and len(tags) < 12:
                 seen.add(t); tags.append(t)
         content = ' '.join(x for x in [views, '标签: ' + ' '.join(tags) if tags else ''] if x)
-        media = self._media(page)
-        play = ('正片$%s$$$正片$direct:%s' % (media, media)) if media else '正片$%s' % vid
+        mpath, hosts = self._media_info(page)
+        if mpath:
+            play = '$$$'.join(['正片$p1:%s:%s' % (vid, mpath),
+                               '正片$p2:%s:%s' % (vid, mpath),
+                               '正片$direct:%s:%s' % (vid, mpath),
+                               '正片$sniff:%s' % vid])
+            # 后台预热清单+密钥, 点播时 localProxy 秒出 (线程起不来也不影响)
+            try:
+                import threading
+                threading.Thread(target=self._warm, args=(mpath, hosts), daemon=True).start()
+            except Exception: pass
+        else:
+            play = '正片$sniff:%s' % vid
         return {'list': [{'vod_id': vid, 'vod_name': title, 'vod_pic': self._pic(pic),
                 'vod_remarks': views, 'vod_content': content,
-                'vod_play_from': '汤头条专线$$$汤头条直连线', 'vod_play_url': play}]}
+                'vod_play_from': '汤头条专线$$$汤头条线路02$$$汤头条直连线$$$汤头条嗅探线',
+                'vod_play_url': play}]}
     def _media(self, page):
         media = ''
         mu = re.search(r'data-url="([^"]+)"', page)
@@ -429,36 +447,113 @@ class Spider(_Base):
             mm = re.search(r'https?://[^\s"\'<>]+\.m3u8[^\s"\'<>]*', page)
             media = html.unescape(mm.group(0)) if mm else ''
         return media if re.match(r'https://', media or '', re.I) and '.m3u8' in media else ''
+    def _media_info(self, page):
+        """返回 (m3u8相对路径, CDN线路列表)。cdn_lines 是站方两条播放线路。"""
+        hosts = []
+        m = re.search(r"cdn_lines\s*=\s*'(\[.*?\])'", page, re.S)
+        if m:
+            try:
+                for it in json.loads(m.group(1).replace('\\/', '/')):
+                    h = str(it.get('cdnLine') or '').rstrip('/')
+                    if h.startswith('https://') and h not in hosts: hosts.append(h)
+            except Exception: pass
+        mc = re.search(r'data-cdnline="([^"]+)"', page)
+        if mc:
+            h = html.unescape(mc.group(1)).strip().rstrip('/')
+            if h.startswith('https://') and h not in hosts: hosts.insert(0, h)
+        for h in CDN_HOSTS:
+            if h not in hosts: hosts.append(h)
+        path = ''
+        mu = re.search(r'data-url="([^"]+)"', page)
+        if mu:
+            u = html.unescape(mu.group(1)).strip()
+            if '.m3u8' in u:
+                path = re.sub(r'^https?://[^/]+', '', u)
+                if not path.startswith('/'): path = '/' + path
+        if not path:
+            mm = re.search(r'https?://[^\s"\'<>]+\.m3u8[^\s"\'<>]*', page)
+            if mm: path = re.sub(r'^https?://[^/]+', '', html.unescape(mm.group(0)))
+        return (path if '.m3u8' in path else ''), hosts
+    def _fetch_playlist(self, path, hosts, deadline):
+        """双线挨个试取清单+密钥并缓存; 返回 (清单文本, 成功线路) 或 ('','')。"""
+        cached = self._pl_cache.get((path, hosts[0]))
+        if cached: return cached
+        for host in hosts:
+            if time.time() > deadline - 0.5: break
+            try:
+                content = self._fetch_bytes(host + path, timeout=max(2, min(5, deadline - time.time())), tries=1)
+            except Exception:
+                continue
+            if b'#EXTM3U' not in content[:100]: continue
+            txt = content.decode('utf-8', 'ignore')
+            self._pl_cache[(path, host)] = (txt, host)
+            if not self._key_cache:
+                try:
+                    key = self._fetch_bytes(host + '/keyhome/video.key', timeout=4, tries=1)
+                    if len(key) == 16: self._key_cache = key
+                except Exception: pass
+            return txt, host
+        return '', ''
+    def _warm(self, path, hosts):
+        try: self._fetch_playlist(path, hosts, time.time() + 12)
+        except Exception: pass
     def playerContent(self, flag, id, vipFlags):
-        raw = str(id or '').strip()
-        use_proxy = not (raw.startswith('direct:') or '直连' in str(flag or ''))
-        if raw.startswith(('proxy:', 'direct:')): raw = raw.split(':', 1)[1]
-        media, base, vid = '', (self._base or BASES[0]), ''
-        if re.match(r'https://', raw, re.I) and '.m3u8' in raw:
-            media = raw  # 详情已现取, 零网络直出
+        raw = str(id or '').strip(); flag = str(flag or '')
+        base = self._base or BASES[0]
+        # 嗅探线: 壳 WebView 打开详情页, 站方播放器自选 CDN 线路
+        if raw.startswith('sniff:') or '嗅探' in flag:
+            vid = re.sub(r'\D', '', raw.split(':', 1)[-1])
+            if vid:
+                return {'parse': 1, 'url': base + '/video/%s/' % vid,
+                        'header': {'User-Agent': UA, 'Referer': base + '/'}}
+            return {'parse': 0, 'url': '', 'header': {}}
+        mode, vid, path = 'p1', '', ''
+        m = re.match(r'^(p1|p2|direct):(\d+):(/.*\.m3u8.*)$', raw)
+        if m:
+            mode, vid, path = m.group(1), m.group(2), m.group(3)
+        elif re.match(r'https://', raw, re.I) and '.m3u8' in raw:
+            path = re.sub(r'^https?://[^/]+', '', raw)  # 旧收藏完整地址
+            mode = 'direct' if '直连' in flag else 'p1'
         else:
-            m = re.search(r'/video/(\d+)/', raw) or re.match(r'^(\d+)$', raw)
-            if not m:
+            mm = re.search(r'/video/(\d+)/', raw) or re.match(r'^(\d+)$', raw)
+            if not mm:
                 return {'parse': 0, 'url': '', 'header': {}}
-            vid = m.group(1)
+            vid = mm.group(1)
             try:
                 page, base = self._detail_page(vid, time.time() + 13)
             except Exception:
-                return {'parse': 0, 'url': '', 'header': {}}
-            media = self._media(page)
-        if not media:
-            return {'parse': 0, 'url': '', 'header': {}}
-        header = {'Referer': base + '/', 'User-Agent': UA}
-        if use_proxy:
-            try: proxy = self.getProxyUrl()
-            except Exception: proxy = ''
-            if proxy:
-                return {'parse': 0, 'url': proxy + '&action=m3u8&url=' + quote_plus(media) + '&f=index.m3u8', 'header': header}
-        return {'parse': 0, 'url': media, 'header': header}
+                return {'parse': 1, 'url': base + '/video/%s/' % vid,
+                        'header': {'User-Agent': UA, 'Referer': base + '/'}}
+            path, _hosts = self._media_info(page)
+            if not path:
+                return {'parse': 1, 'url': base + '/video/%s/' % vid,
+                        'header': {'User-Agent': UA, 'Referer': base + '/'}}
+        hosts = list(CDN_HOSTS)
+        if mode == 'p2': hosts.reverse()
+        header = {'User-Agent': UA}
+        if mode == 'direct':
+            # 直连优先: 不走代理, 清单直出 (切片为清单内 CloudFront)
+            return {'parse': 0, 'url': hosts[0] + path, 'header': header}
+        # 专线/线路02: 先取清单+密钥缓存, 代理秒出; 切片改写站方 CDN
+        txt, host = self._fetch_playlist(path, hosts, time.time() + 11)
+        if not txt:
+            # 两条 CDN 都取不到清单时退嗅探, 不给死地址
+            if vid:
+                return {'parse': 1, 'url': base + '/video/%s/' % vid,
+                        'header': {'User-Agent': UA, 'Referer': base + '/'}}
+            return {'parse': 0, 'url': hosts[0] + path, 'header': header}
+        try: proxy = self.getProxyUrl()
+        except Exception: proxy = ''
+        if proxy:
+            return {'parse': 0,
+                    'url': proxy + '&action=m3u8&path=' + quote_plus(path) +
+                           '&host=' + quote_plus(host) + '&f=index.m3u8',
+                    'header': header}
+        return {'parse': 0, 'url': host + path, 'header': header}
     # ---- misc ----
-    def _fetch_bytes(self, url, timeout=10):
+    def _fetch_bytes(self, url, timeout=10, tries=3):
         last=None; content=b''
-        for _ in range(3):
+        for _ in range(max(1, tries)):
             try:
                 req=urllib.request.Request(url,headers={'User-Agent':UA,'Referer':'https://tangttiao.cc/'})
                 with urllib.request.urlopen(req,timeout=timeout,context=_SSL) as r:
@@ -476,12 +571,58 @@ class Spider(_Base):
                 if content: return content
         if content: return content
         raise RuntimeError(str(last))
+    def _rewrite_playlist(self, txt, host, proxy):
+        out=[]
+        for line in txt.splitlines():
+            if 'URI="' in line:
+                line=re.sub(r'URI="([^"]+)"',
+                    lambda m:'URI="'+proxy+'&action=key&url='+
+                        quote_plus(urljoin(host+'/',m.group(1)))+'&f=key.bin"',line)
+            elif line and not line.startswith('#'):
+                u=line.strip()
+                # 切片域名 CloudFront -> 站方 CDN 同路径 (实测可取且解密正常)
+                u=re.sub(r'^https?://[^/]+\.cloudfront\.net',host,u)
+                if not re.match(r'https?://',u): u=urljoin(host+'/',u)
+                line=u
+            out.append(line)
+        return ('\n'.join(out)+'\n').encode()
     def localProxy(self, param):
         param=param or {}; action=str(param.get('action') or '')
+        if action=='key' and getattr(self,'_key_cache',b''):
+            return [200,'application/octet-stream',self._key_cache]
+        if action=='m3u8':
+            path=unquote(str(param.get('path') or ''))
+            host=unquote(str(param.get('host') or '')) or CDN_HOSTS[0]
+            url=unquote(str(param.get('url') or ''))
+            if url and not path:
+                path=re.sub(r'^https?://[^/]+','',url)
+                host=re.match(r'https?://[^/]+',url).group(0)
+            if not path.startswith('/') or '.m3u8' not in path:
+                return [404,'text/plain; charset=utf-8',b'bad path']
+            hosts=[host]+[h for h in CDN_HOSTS if h!=host]
+            txt,real=self._fetch_playlist(path,hosts,time.time()+9)
+            if not txt:
+                return [502,'text/plain; charset=utf-8',b'playlist fetch error']
+            try: proxy=self.getProxyUrl()
+            except Exception: proxy=''
+            if not proxy:
+                return [200,'application/vnd.apple.mpegurl',txt.encode()]
+            return [200,'application/vnd.apple.mpegurl',
+                    self._rewrite_playlist(txt,real,proxy)]
         url=unquote(str(param.get('url') or ''))
         if not re.match(r'^https?://',url):
             return [404,'text/plain; charset=utf-8',b'bad url']
-        try: content=self._fetch_bytes(url, timeout=7 if action in ('m3u8','key','pic') else 15)
+        if action=='key':
+            # 双线取密钥
+            for h in CDN_HOSTS:
+                try:
+                    content=self._fetch_bytes(h+'/keyhome/video.key',timeout=4,tries=1)
+                    if len(content)==16:
+                        self._key_cache=content
+                        return [200,'application/octet-stream',content]
+                except Exception: pass
+            return [502,'text/plain; charset=utf-8',b'key fetch error']
+        try: content=self._fetch_bytes(url, timeout=7 if action=='pic' else 15)
         except Exception as e:
             return [502,'text/plain; charset=utf-8',('fetch error: %s'%e).encode()]
         if action=='pic':
@@ -489,22 +630,6 @@ class Spider(_Base):
                 return [200,'image/jpeg',content]
             return [502,'text/plain; charset=utf-8',b'bad pic']
         if action=='seg': return [200,'video/mp2t',content]
-        if action=='key': return [200,'application/octet-stream',content]
-        if action=='m3u8':
-            if b'#EXTM3U' not in content[:100]:
-                return [502,'text/plain; charset=utf-8',b'bad m3u8']
-            try: proxy=self.getProxyUrl()
-            except Exception: proxy=''
-            if not proxy:
-                return [200,'application/vnd.apple.mpegurl',content]
-            out=[]
-            for line in content.decode('utf-8','ignore').splitlines():
-                if 'URI="' in line:
-                    line=re.sub(r'URI="([^"]+)"',lambda m:'URI="'+proxy+'&action=key&url='+quote_plus(urljoin(url,m.group(1)))+'&f=key.bin"',line)
-                elif line and not line.startswith('#'):
-                    line=urljoin(url,line.strip())  # 切片直连流式, 不整段代理
-                out.append(line)
-            return [200,'application/vnd.apple.mpegurl',('\n'.join(out)+'\n').encode()]
         return [404,'text/plain; charset=utf-8',b'bad action']
     def proxy(self, param):
         return self.localProxy(param)

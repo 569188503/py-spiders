@@ -373,7 +373,7 @@
       "key": "tangtoutiao",
       "name": "[吃瓜] 汤头条",
       "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/汤头条.py?v=20261224t",
+      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/汤头条.py?v=20261224u",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 1
