@@ -3793,7 +3793,321 @@ def _ep_pref_mark(single: bool) -> None:
 
 
 _VIDEO_MODEL_BUDGET = 9.0     # 一次取播放模型的总时间预算（秒）
-_VIDEO_MODEL_MAX_TRIES = 6    # 最多打几次上游（旧版最多 30 次，外层还再乘 3）
+_VIDEO_MODEL_MAX_TRIES = 2    # 最多打几次上游（旧版最多 30 次，外层还再乘 3）
+
+
+
+# ===== 2026-12-24 现行取流链（ttEncrypt 注册身份 + 单集/video_tab/player-v5）=====
+# 上游 2026-12-23 现行实现（hongguo-web app-source/playback-device）要点：
+# 旧链路持久化复用同一设备号 + 内置三对共享号，身份被判空后整批 200 空体；
+# 且明文 JSON 注册的身份信任低。现行链路：ttEncrypt 加密注册匿名身份
+# （含 cdid），单集接口 reading.snssdk.com/novel/player/video_model/v1/
+# （73932 设备族 + ts + _rticket branch0，只发 khronos/helios/medusa 三头），
+# 空响应同身份补 video_tab GET，再退 player/v1 gzip；同一身份成功 3 次主动
+# 轮换，被判空换新身份重试一次。请求收敛，不再 6 组合轮打。
+_HG_PB_LOCK = threading.Lock()
+_HG_PB_STATE = {"identity": None, "fetches": 0, "last_rotate": 0.0, "last_reject_rotate": 0.0}
+_HG_PB_KDF_SALT = bytes.fromhex(
+    "4dd4c2e6b83162090e52b3c7a6733ba41cb2462b829ab58a196b39db57177524"
+    "f49baf7f08e8d68d26a72e37c1a95a2f1f05a51892aef2949732b62a38aadd58")
+_HG_PB_REGISTER_URL = ("https://log5-applog-lf.fqnovel.com/service/2/device_register/"
+                       "?tt_data=a&cronet_version=8d40f833_2026-03-03"
+                       "&ttnet_version=4.2.243.31-douyin&use_store_region_cookie=1")
+_HG_PB_SINGLE_API = "https://reading.snssdk.com/novel/player/video_model/v1/"
+_HG_PB_VIDEO_TAB_API = ("https://api5-normal-sinfonlineb.fqnovel.com"
+                        "/reading/bookapi/video_tab/multi_video_model/v1/")
+_HG_PB_PLAYER_API = ("https://api5-normal-sinfonlinea.fqnovel.com"
+                     "/novel/player/multi_video_model/player/v1")
+
+
+def _hg_aes_cbc_encrypt(key, iv, data):
+    if AES_BACKEND == "cryptography":
+        enc = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+        return enc.update(data) + enc.finalize()
+    if AES_BACKEND == "pycryptodome":
+        return CryptoAES.new(key, CryptoAES.MODE_CBC, iv).encrypt(data)
+    aes = _PureAES128(key)
+    out = bytearray()
+    prev = bytes(iv)
+    for i in range(0, len(data), 16):
+        block = bytes(a ^ b for a, b in zip(data[i:i + 16], prev))
+        prev = aes.encrypt_block(block)
+        out += prev
+    return bytes(out)
+
+
+def _hg_pb_register():
+    """ttEncrypt 加密注册匿名播放身份，返回 {device_id,iid,cdid}。"""
+    import gzip as _gzip
+    import uuid as _uuid
+    now = int(time.time() * 1000)
+    cdid = str(_uuid.uuid4())
+    header = {
+        "display_name": "红果免费短剧", "update_version_code": 73932,
+        "manifest_version_code": 73932, "app_version_minor": "7.3.9.32",
+        "aid": 8662, "channel": "update_64", "package": "com.phoenix.read",
+        "app_version": "7.3.9.32", "version_code": 73932,
+        "sdk_version": "3.7.0-rc.34-fanqie-xiaoshuo", "sdk_target_version": 29,
+        "git_hash": "3a88f4e", "os": "Android", "os_version": "16", "os_api": 36,
+        "device_model": "25053RT47C", "device_brand": "Redmi",
+        "device_manufacturer": "Redmi", "cpu_abi": "arm64-v8a",
+        "release_build": "b5e187f", "density_dpi": 520,
+        "display_density": "mdpi", "resolution": "1280x2772", "language": "zh",
+        "timezone": 8, "access": "wifi", "not_request_sender": 0,
+        "carrier": "CHINA MOBILE", "mcc_mnc": "46000",
+        "rom": "eng.root.20231116.160340", "rom_version": "W528JS release-keys",
+        "cdid": cdid, "sig_hash": "56a962410c494bbaf0b58dba20cae56f",
+        "openudid": os.urandom(8).hex(), "clientudid": str(_uuid.uuid4()),
+        "ipv6_list": [], "region": "CN", "tz_name": "Asia/Shanghai",
+        "tz_offset": 28800, "sim_region": "cn", "sim_serial_number": [],
+        "oaid_may_support": False, "req_id": str(_uuid.uuid4()),
+        "device_platform": "android",
+        "custom": {"account_region_src": "fallback", "account_region": "cn",
+                   "host_bit": 64, "dragon_device_type": "phone"},
+        "pre_installed_channel": "", "apk_first_install_time": now,
+        "is_system_app": 0, "sdk_flavor": "china", "guest_mode": 0,
+    }
+    compressed = _gzip.compress(json.dumps(
+        {"magic_tag": "ss_app_log", "header": header, "_gen_time": now},
+        ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    random32 = os.urandom(32)
+    derived = hashlib.sha512(
+        hashlib.sha512(random32).digest() + _HG_PB_KDF_SALT).digest()
+    plaintext = hashlib.sha512(compressed).digest() + compressed
+    pad = 16 - (len(plaintext) % 16)
+    plaintext += bytes([pad]) * pad
+    body = (bytes.fromhex("746305100000") + random32
+            + _hg_aes_cbc_encrypt(derived[:16], derived[16:32], plaintext))
+    resp = requests.post(_HG_PB_REGISTER_URL, data=body, timeout=8, headers={
+        "User-Agent": "com.phoenix.read/72232 (Linux; U; Android 16; zh_CN; "
+                      "25053RT47C; Build/BP2A.250605.031.A3)",
+        "Accept": "application/json",
+        "Content-Type": "application/octet-stream;tt-data=a",
+        "log-encode-type": "gzip", "x-ss-dp": "8662",
+        "x-ss-req-ticket": str(now), "x-vc-bdturing-sdk-version": "4.0.3.cn",
+        "lc": "101", "sdk-version": "2", "passport-sdk-version": "5051452",
+        "x-neptune": "-8|50:51:59:30:40:47:49:39",
+        "x-ss-stub": hashlib.md5(body).hexdigest().upper(),
+    })
+    data = resp.json() if resp.status_code == 200 else {}
+    if not isinstance(data, Mapping):
+        data = {}
+    did = str(data.get("device_id_str") or data.get("device_id") or "")
+    iid = str(data.get("install_id_str") or data.get("install_id") or "")
+    code = data.get("code", data.get("Code", 0))
+    if not (did.isdigit() and iid.isdigit() and str(code) == "0"):
+        raise HongguoPluginError("匿名播放设备注册失败", code="HG_E_DEVICE")
+    _hg_diag("device", "ttEncrypt-register", did=_hg_tail(did), iid=_hg_tail(iid))
+    return {"device_id": did, "iid": iid, "cdid": cdid}
+
+
+def _hg_pb_identity(force_new=False):
+    with _HG_PB_LOCK:
+        ident = _HG_PB_STATE["identity"]
+        exhausted = _HG_PB_STATE["fetches"] >= 3
+        cooled = time.time() - _HG_PB_STATE["last_rotate"] >= 15
+        if ident and not force_new and not (exhausted and cooled):
+            return ident
+    ident = _hg_pb_register()
+    with _HG_PB_LOCK:
+        _HG_PB_STATE.update(identity=ident, fetches=0, last_rotate=time.time())
+    return ident
+
+
+def _hg_pb_get_iv(iv, data):
+    value = iv
+    for i, d in enumerate(data):
+        if i % 2 == 0:
+            value = ((value >> 4) ^ value ^ ((value << 6) & 0xFFFFFFFF) ^ d) & 0xFFFFFFFF
+        else:
+            value = (~((value >> 7) ^ value ^ (((d | (value << 12)) & 0xFFFFFFFF)))) & 0xFFFFFFFF
+    return value
+
+
+def _hg_pb_branch0(query, body, epoch):
+    body_md5 = hashlib.md5(body).digest() if body else bytes(16)
+    q = _HG_PROFILE_NS["_sm3"](query.encode("utf-8"))
+    iv = _hg_pb_get_iv(_hg_pb_get_iv(_hg_pb_get_iv(0x20230928, q), body_md5),
+                       struct.pack("<i", int(epoch)))
+    return (iv & 15) == 12
+
+
+def _hg_pb_sign(base, values, body):
+    """V5 播放签名：_rticket 抖动到 branch0，只发 khronos/helios/medusa。"""
+    now_ms = int(time.time() * 1000)
+    epoch = now_ms // 1000
+    body_text = body if body else None
+    for offset in range(1024):
+        params = dict(values)
+        params["_rticket"] = str(now_ms + offset)
+        query = _hg_profile_canon(params)
+        if not _hg_pb_branch0(query, body, epoch):
+            continue
+        url = base + "?" + query
+        all_headers = _HG_PROFILE_NS["profile_sign_headers"](
+            url, body_text, epoch, str(values.get("device_id") or ""))
+        headers = {k: all_headers[k] for k in
+                   ("x-khronos", "x-helios", "x-medusa") if k in all_headers}
+        if body:
+            headers["x-ss-stub"] = hashlib.md5(body).hexdigest().upper()
+        return url, headers
+    raise HongguoPluginError("无法生成播放签名", code="HG_E_SIGN_REJECTED")
+
+
+def _hg_pb_device_values(identity):
+    values = dict(_HG_PROFILE_QUERY_BASE)
+    values.update({"iid": identity["iid"], "cdid": identity["cdid"],
+                   "device_id": identity["device_id"]})
+    return values
+
+
+def _hg_pb_model_of(data, vid, single):
+    if not isinstance(data, Mapping) or not data:
+        return None
+    if single:
+        model = data.get("video_model")
+        if isinstance(model, str):
+            try:
+                model = json.loads(model)
+            except Exception:
+                model = None
+        if isinstance(model, Mapping) and model:
+            return dict(model)
+        if data.get("video_list") or data.get("fallback_api"):
+            return dict(data)
+    rows = data.get("video_model_data") if isinstance(data.get("video_model_data"), Mapping) else None
+    if rows is None:
+        map1004 = data.get("1004") if isinstance(data.get("1004"), Mapping) else None
+        rows = map1004 if map1004 is not None else data
+    entry = rows.get(str(vid)) if isinstance(rows, Mapping) else None
+    if isinstance(entry, Mapping):
+        model = entry.get("video_model")
+        if isinstance(model, str):
+            try:
+                model = json.loads(model)
+            except Exception:
+                model = None
+        if isinstance(model, Mapping) and model:
+            return dict(model)
+    return None
+
+
+def _hg_pb_fetch_once(vid, identity):
+    """单集 -> video_tab -> player/v1，同身份三路径；全空抛 SIGN_REJECTED。"""
+    # 1) 单集接口
+    payload = {"video_id": str(vid), "content_type": 1, "biz_param": {
+        "detail_page_version": 0, "device_level": 3, "disable_digg_stat": False,
+        "need_all_video_definition": True, "need_mp4_align": False,
+        "use_os_player": False, "use_server_dns": False, "video_platform": 1024}}
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    values = _hg_pb_device_values(identity)
+    values["ts"] = str(int(time.time()))
+    url, sig = _hg_pb_sign(_HG_PB_SINGLE_API, values, body)
+    headers = {"User-Agent": APP_UA,
+               "Accept": "application/json; charset=utf-8,application/x-protobuf",
+               "Content-Type": "application/json; charset=UTF-8",
+               "x-xs-from-web": "0", "x-ss-req-ticket": str(int(time.time() * 1000)),
+               "x-tt-request-tag": "t=0;n=0", "sdk-version": "2",
+               "passport-sdk-version": "50561",
+               "x-vc-bdturing-sdk-version": "3.7.2.cn", "x-tt-dt": ""}
+    headers.update(sig)
+    resp = requests.post(url, headers=headers, data=body, timeout=15,
+                         allow_redirects=False)
+    model = None
+    if resp.status_code == 200 and (resp.content or b"").strip():
+        try:
+            j = resp.json()
+        except Exception:
+            j = {}
+        if isinstance(j, Mapping) and str(j.get("Code", j.get("code", 0))) == "0":
+            model = _hg_pb_model_of(j.get("data"), vid, single=True)
+    if model:
+        _hg_diag("sign", "hit", api="single-v5", sign="ttidentity")
+        return model
+    _hg_diag("sign", "miss", api="single-v5", sign="ttidentity",
+             host="reading.snssdk.com", code="HG_E_SIGN_REJECTED")
+    # 2) video_tab GET 恢复（严格只认本集）
+    values = _hg_pb_device_values(identity)
+    values.update({"video_id": str(vid), "video_id_type": "0",
+                   "device_level": "1", "need_all_video_definition": "1",
+                   "need_mp4_align": "0", "use_os_player": "0",
+                   "video_platform": "1024", "source": "0", "from_video_id": ""})
+    url, sig = _hg_pb_sign(_HG_PB_VIDEO_TAB_API, values, None)
+    headers = {"User-Agent": APP_UA, "Accept-Language": "zh-CN,zh;q=0.9"}
+    headers.update(sig)
+    resp = requests.get(url, headers=headers, timeout=15, allow_redirects=False)
+    if resp.status_code == 200 and (resp.content or b"").strip():
+        try:
+            j = resp.json()
+        except Exception:
+            j = {}
+        if isinstance(j, Mapping) and str(j.get("Code", j.get("code", 0))) == "0":
+            model = _hg_pb_model_of(j.get("data"), vid, single=False)
+    if model:
+        _hg_diag("sign", "hit", api="video_tab", sign="ttidentity")
+        return model
+    _hg_diag("sign", "miss", api="video_tab", sign="ttidentity",
+             host="api5-normal-sinfonlineb.fqnovel.com", code="HG_E_SIGN_REJECTED")
+    # 3) 旧 player/v1 gzip POST（a 域名，74332 设备族）
+    import gzip as _gzip
+    payload = {"biz_param": {
+        "detail_page_version": 0, "device_level": 1, "disable_digg_stat": False,
+        "disable_video_relate_book": False, "need_all_video_definition": True,
+        "need_mp4_align": False, "use_os_player": False,
+        "use_server_dns": False, "video_platform": 1024},
+        "mixed_video_id_map": {"1004": [str(vid)]}, "dr_scene": "player"}
+    body = _gzip.compress(json.dumps(
+        payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    values = {"aid": "8662", "app_name": "novelread", "version_code": "74332",
+              "version_name": "7.4.3.32", "channel": "vivo_8662_64",
+              "device_platform": "android", "device_type": "PGT-AN10",
+              "os_version": "12", "update_version_code": "74332",
+              "iid": identity["iid"], "cdid": identity["cdid"],
+              "device_id": identity["device_id"]}
+    url, sig = _hg_pb_sign(_HG_PB_PLAYER_API, values, body)
+    headers = {"User-Agent": "com.phoenix.read/73932 (Linux; U; Android 12; "
+                             "zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)",
+               "Accept": "application/json", "Content-Encoding": "gzip",
+               "Content-Type": "application/json; charset=utf-8"}
+    headers.update(sig)
+    resp = requests.post(url, headers=headers, data=body, timeout=15,
+                         allow_redirects=False)
+    if resp.status_code == 200 and (resp.content or b"").strip():
+        try:
+            j = resp.json()
+        except Exception:
+            j = {}
+        if isinstance(j, Mapping) and str(j.get("Code", j.get("code", 0))) == "0":
+            model = _hg_pb_model_of(j.get("data"), vid, single=False)
+    if model:
+        _hg_diag("sign", "hit", api="player-v5", sign="ttidentity")
+        return model
+    _hg_diag("sign", "miss", api="player-v5", sign="ttidentity",
+             host="api5-normal-sinfonlinea.fqnovel.com", code="HG_E_SIGN_REJECTED")
+    raise HongguoPluginError("上游取流接口返回空响应（HTTP 200）",
+                             code="HG_E_SIGN_REJECTED")
+
+
+def _hg_pb_video_model(video_id):
+    """现行链路入口：身份轮换 + 被判空换新身份重试一次。"""
+    last_err = None
+    for attempt in range(2):
+        identity = _hg_pb_identity(force_new=(attempt > 0))
+        try:
+            model = _hg_pb_fetch_once(video_id, identity)
+            with _HG_PB_LOCK:
+                _HG_PB_STATE["fetches"] += 1
+            return model
+        except Exception as err:
+            last_err = err
+            if _hg_err_code(err) != "HG_E_SIGN_REJECTED" or attempt >= 1:
+                raise
+            with _HG_PB_LOCK:
+                if time.time() - _HG_PB_STATE["last_reject_rotate"] < 15:
+                    raise
+                _HG_PB_STATE["last_reject_rotate"] = time.time()
+            _hg_diag("device", "播放身份被判空，换新身份重试", vid=video_id)
+    raise last_err
 
 
 def _video_model_rotating(video_id: str, config: Mapping[str, Any]) -> dict[str, Any]:
@@ -3809,6 +4123,15 @@ def _video_model_rotating(video_id: str, config: Mapping[str, Any]) -> dict[str,
     tried: list = []
     started = time.time()
     deadline = started + _VIDEO_MODEL_BUDGET
+    # 2026-12-24：先走现行 ttEncrypt 身份链路；旧组合只补两次收敛兜底，
+    # 空响应时连打会延长上游对身份/IP 的判空（见 hongguoTV issue #116）。
+    try:
+        return _hg_pb_video_model(video_id)
+    except Exception as err:
+        last_err = err
+        tried.append("ttidentity:%s" % _hg_err_code(err))
+        _hg_diag("sign", "miss", api="ttidentity", sign="ttidentity",
+                 code=_hg_err_code(err), ms=_hg_ms(started))
     signs = _sign_modes_ordered()
     endpoints = _ep_modes_ordered()
     combos = [(sign_mode, single) for sign_mode in signs for single in endpoints]
@@ -3860,8 +4183,8 @@ def _video_model_rotating(video_id: str, config: Mapping[str, Any]) -> dict[str,
 # 一旦拿到非空 JSON 就把会话放进缓存，用户再点一次立刻起播。
 _WARM_LOCK = threading.Lock()
 _WARM_ACTIVE: set = set()
-_WARM_WINDOW = 180.0
-_WARM_INTERVAL = 4.0
+_WARM_WINDOW = 100.0
+_WARM_INTERVAL = 25.0
 
 
 def _warm_burst(video_id: str, config: Mapping[str, Any], quality: str) -> None:
