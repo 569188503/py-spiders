@@ -1,7 +1,7 @@
 #!/usr/bin/python
 # -*- coding: utf-8 -*-
 """
-汤头条 (tangttiao.cc) TVBox py源 v20261224w
+汤头条 (tangttiao.cc) TVBox py源 v20261224x
 来源: 插件JS 汤头条.js (m.tangttiao.cc, 混淆) 逆向协议移植,
 另参考海阔流苏模板 csdown.js (旧 api host dpi4.tbrapi.org /pwa.php,
 与现站 HTML 结构不同, 本源按插件现行协议走 HTML 抠取)。
@@ -35,6 +35,11 @@ https 兜底; 截断 partial 抢救 (IncompleteRead.partial 不丢), 卡片够�
 同时取页改 identity 不压缩 (gzip截断解不出卡片), https/http 交替
 轮试 (防壳拦明文http或移动拦https其一), 截断页有4张卡就用,
 诊断卡带版本号+每条线路失败原因, 截图即可定位。
+2026-12-24晚x版: 手机VPN开仍w版诊断卡、点诊断详情只显示信息不完整。
+旧发布页abc90/ttt5已停放导航页无同站备用域名。根因方向: 本源只用urllib,
+壳宿主fetch(requests/OkHttp通道)未用, urllib在手机TLS/明文http可能全挂。
+x版取页双通道: 宿主fetch优先、requests次之、urllib兜底, 每域名轮试;
+诊断卡vod_id编码失败原因, 点详情直接显示哪条线路哪通道什么错。
 """
 import sys, re, json, ssl, gzip, time, html
 from urllib.parse import quote, quote_plus, unquote, urljoin, urlparse
@@ -213,6 +218,35 @@ class Spider(_Base):
         return {}
     def destroy(self): return {}
     # ---- net ----
+    def _host_raw(self, url, deadline, referer=''):
+        """宿主 fetch 通道 (壳的网络栈)。无宿主 fetch 时抛 AttributeError。"""
+        fetch = getattr(super(), 'fetch', None)
+        if not callable(fetch):
+            raise AttributeError('no host fetch')
+        left = deadline - time.time()
+        if left <= 0.5: raise TimeoutError('timeout')
+        hdr = {'User-Agent': UA, 'Accept-Language': 'zh-CN,zh;q=0.9'}
+        if referer: hdr['Referer'] = referer
+        try:
+            r = fetch(url, headers=hdr, timeout=max(1, min(5, left)))
+        except TypeError:
+            r = fetch(url, headers=hdr)
+        txt = getattr(r, 'text', None)
+        if txt is None:
+            content = getattr(r, 'content', None)
+            txt = content.decode('utf-8', 'ignore') if isinstance(content, (bytes, bytearray)) else str(r)
+        if not txt: raise RuntimeError('empty response')
+        return txt, url
+    def _requests_raw(self, url, deadline, referer=''):
+        import requests
+        left = deadline - time.time()
+        if left <= 0.5: raise TimeoutError('timeout')
+        hdr = {'User-Agent': UA, 'Accept-Language': 'zh-CN,zh;q=0.9'}
+        if referer: hdr['Referer'] = referer
+        r = requests.get(url, headers=hdr, timeout=max(1, min(5, left)), verify=False)
+        txt = r.text or ''
+        if not txt: raise RuntimeError('empty response')
+        return txt, r.url
     def _raw(self, url, deadline, referer=''):
         left = deadline - time.time()
         if left <= 0.5: raise TimeoutError('timeout')
@@ -261,14 +295,42 @@ class Spider(_Base):
             return hit[1], hit[2]
         bases = ([self._base] if self._base and self._base not in BASES else []) + list(BASES)
         # 轮试顺序: 前两条 (http/https主域) 多试, m/www 跳https只垫后
-        order = bases[:2] * 3 + bases[2:] + bases[:2] * 2
+        order = bases + ['http://m.tangttiao.cc', 'http://www.tangttiao.cc'] + bases[:2]
         last = None; partial = None; errs = []
         for base in order:
             if time.time() > deadline - 0.5: break
+            txt = final = None; chan_err = None
+            for chan, fn in (('host', self._host_raw), ('req', self._requests_raw),
+                             ('url', self._raw)):
+                if time.time() > deadline - 0.5: break
+                try:
+                    txt, final = fn(base + path, deadline, base + '/')
+                    if txt and len(txt) >= 500 and (self._usable(txt) or '</html>' in txt[-3000:]):
+                        break
+                    chan_err = RuntimeError('short/truncated %d' % len(txt or ''))
+                    errs.append('%s/%s:%s' % (base.replace('://', ':'), chan, chan_err))
+                    if txt and (partial is None or len(txt) > len(partial[0])):
+                        partial = (txt, base)
+                    txt = None
+                except Exception as e:
+                    chan_err = e
+                    if not ((chan == 'host' and isinstance(e, AttributeError)) or (chan == 'req' and isinstance(e, ImportError))):
+                        errs.append('%s/%s:%s:%s' % (base.replace('://', ':'), chan,
+                                     type(e).__name__, str(e)[:60]))
+                    part = getattr(e, 'partial', b'') or b''
+                    if part:
+                        try:
+                            ptxt = part.decode('utf-8', 'ignore')
+                            if partial is None or len(ptxt) > len(partial[0]):
+                                partial = (ptxt, base)
+                        except Exception: pass
+            if txt is None:
+                last = chan_err
+                continue
             try:
-                txt, final = self._raw(base + path, deadline, base + '/')
+                pass
             except Exception as e:
-                last = e; errs.append('%s:%s' % (base.split('://')[0], type(e).__name__))
+                last = e
                 part = getattr(e, 'partial', b'') or b''
                 if part:
                     try:
@@ -300,14 +362,16 @@ class Spider(_Base):
             self._base = partial[1]
             cache[path] = (time.time(), partial[0], partial[1])
             return partial
-        raise RuntimeError('汤头条线路暂不可用 %s (%s)' % (last, ','.join(errs[-6:])))
+        raise RuntimeError('汤头条线路暂不可用 %s (%s)' % (last, '; '.join(errs[:10])))
     # ---- helpers ----
     def _banned(self, s):
         s = (s or '').lower()
         return any(b in s for b in BAN)
     def _diag(self, msg):
-        return [{'vod_id': 'diag', 'vod_name': '⚠[w版] ' + msg, 'vod_pic': '',
-                 'vod_remarks': '诊断', 'vod_content': msg}]
+        self._err = msg
+        return [{'vod_id': 'diag:' + quote(msg, safe=''),
+                 'vod_name': '⚠[x版] ' + msg, 'vod_pic': '',
+                 'vod_remarks': '点开看失败原因', 'vod_content': msg}]
     def _pic(self, pic):
         if not pic: return ''
         try: proxy = self.getProxyUrl()
@@ -405,6 +469,11 @@ class Spider(_Base):
         return page, base
     def detailContent(self, ids):
         vid = str(ids[0] if ids else '')
+        if vid.startswith('diag:') or vid == 'diag':
+            msg = unquote(vid[5:]) if vid.startswith('diag:') else (getattr(self, '_err', '') or '列表取不到')
+            return {'list': [{'vod_id': 'diag', 'vod_name': '⚠[x版] 汤头条列表取不到',
+                    'vod_pic': '', 'vod_remarks': '诊断详情', 'vod_content': msg,
+                    'vod_play_from': '汤头条专线', 'vod_play_url': '暂无播放地址$diag'}]}
         m = re.search(r'/video/(\d+)/', vid) or re.match(r'^(\d+)$', vid.strip())
         vid = m.group(1) if m else ''
         if not vid:
