@@ -12,7 +12,7 @@
 /search/{kw}/{pg}/ 搜索, /video/{19位id}/ 详情 (span.title/og:image/
 span.people 观看数//tag/ 标签), 播放 data-url 相对路径 +
 data-cdnline 域名拼 https m3u8 (Range探活 #EXTM3U 真列表, AES-128
-切片走 cloudfront), 封面 data-original 直链 JPEG 不内嵌不代理。
+切片走 cloudfront), 封面 data-original 无扩展名且 Content-Type 异常, 走 localProxy 出 cover.jpg; 播放 m3u8 密钥为相对 URI, 走 localProxy 重写清单/密钥/切片 (2026-12-24 手机报修)。
 约束: init零网络, 构造预初始化不调init不崩, home静态分类+list,
 13秒总时限多域名挨个试, 播放 header dict 带 Referer+UA,
 线路名汤头条专线, 未成年词过滤分类/标题/搜索, 空结果诊断卡。
@@ -20,7 +20,7 @@ data-cdnline 域名拼 https m3u8 (Range探活 #EXTM3U 真列表, AES-128
 移动关VPN直连待手机验 (VM走代理, 验不出移动拦不拦)。
 """
 import sys, re, json, ssl, gzip, time, html
-from urllib.parse import quote, unquote, urljoin
+from urllib.parse import quote, quote_plus, unquote, urljoin, urlparse
 import urllib.request, urllib.error
 sys.path.append('..')
 try:
@@ -63,7 +63,7 @@ CATS = [('latest', '最新'),
         ('cate28', '美腿丝足'),
         ('cate29', '经典三级'),
         ('cate34', '粉红鲍鱼'),
-        ('cate37', '母狗调教'),
+        ('cate37', '母狗调教2'),
         ('cate39', '福利姬'),
         ('cate41', 'Xfree影视'),
         ('cate42', '麻豆传媒'),
@@ -270,6 +270,13 @@ class Spider(_Base):
     def _diag(self, msg):
         return [{'vod_id': 'diag', 'vod_name': '⚠ ' + msg, 'vod_pic': '',
                  'vod_remarks': '诊断', 'vod_content': msg}]
+    def _pic(self, pic):
+        if not pic: return ''
+        try: proxy = self.getProxyUrl()
+        except Exception: proxy = ''
+        if proxy:
+            return proxy + '&action=pic&url=' + quote_plus(pic) + '&f=cover.jpg'
+        return pic
     def _cards(self, page, base):
         items, seen, raw = [], set(), 0
         starts = [m.start() for m in re.finditer(r'<li class="stui-vodlist__item', page)]
@@ -299,7 +306,7 @@ class Spider(_Base):
             remark = ''
             mv = re.search(r'<strong>([^<]*观看[^<]*)</strong>', seg)
             if mv: remark = re.sub(r'\s+', ' ', mv.group(1)).strip()
-            items.append({'vod_id': vid, 'vod_name': title, 'vod_pic': pic,
+            items.append({'vod_id': vid, 'vod_name': title, 'vod_pic': self._pic(pic),
                           'vod_remarks': remark, 'vod_content': ''})
         return items, raw
     def _max_page(self, page):
@@ -402,7 +409,7 @@ class Spider(_Base):
             if t and t not in seen and not self._banned(t) and len(tags) < 12:
                 seen.add(t); tags.append(t)
         content = ' '.join(x for x in [views, '标签: ' + ' '.join(tags) if tags else ''] if x)
-        return {'list': [{'vod_id': vid, 'vod_name': title, 'vod_pic': pic,
+        return {'list': [{'vod_id': vid, 'vod_name': title, 'vod_pic': self._pic(pic),
                 'vod_remarks': views, 'vod_content': content,
                 'vod_play_from': '汤头条专线', 'vod_play_url': '正片$%s' % vid}]}
     def playerContent(self, flag, id, vipFlags):
@@ -428,10 +435,62 @@ class Spider(_Base):
         if not re.match(r'https://', media or '', re.I) or '.m3u8' not in media:
             return {'parse': 0, 'url': '', 'header': {}}
         header = {'Referer': '%s/video/%s/' % (base, vid), 'User-Agent': UA}
+        try: proxy = self.getProxyUrl()
+        except Exception: proxy = ''
+        if proxy:
+            return {'parse': 0, 'url': proxy + '&action=m3u8&url=' + quote_plus(media) + '&f=index.m3u8', 'header': header}
         return {'parse': 0, 'url': media, 'header': header}
     # ---- misc ----
+    def _fetch_bytes(self, url, timeout=10):
+        last=None; content=b''
+        for _ in range(3):
+            try:
+                req=urllib.request.Request(url,headers={'User-Agent':UA,'Referer':'https://tangttiao.cc/'})
+                with urllib.request.urlopen(req,timeout=timeout,context=_SSL) as r:
+                    chunks=[]
+                    while True:
+                        try: c=r.read(65536)
+                        except Exception: break
+                        if not c: break
+                        chunks.append(c)
+                    content=b''.join(chunks)
+                if content: return content
+            except Exception as e:
+                last=e; partial=getattr(e,'partial',b'') or b''
+                if len(partial)>len(content): content=partial
+                if content: return content
+        if content: return content
+        raise RuntimeError(str(last))
     def localProxy(self, param):
-        return [404, 'text/plain; charset=utf-8', b'no proxy needed']
+        param=param or {}; action=str(param.get('action') or '')
+        url=unquote(str(param.get('url') or ''))
+        if not re.match(r'^https?://',url):
+            return [404,'text/plain; charset=utf-8',b'bad url']
+        try: content=self._fetch_bytes(url)
+        except Exception as e:
+            return [502,'text/plain; charset=utf-8',('fetch error: %s'%e).encode()]
+        if action=='pic':
+            if content[:2]==b'\xff\xd8' or content[:4]==b'\x89PNG':
+                return [200,'image/jpeg',content]
+            return [502,'text/plain; charset=utf-8',b'bad pic']
+        if action=='seg': return [200,'video/mp2t',content]
+        if action=='key': return [200,'application/octet-stream',content]
+        if action=='m3u8':
+            if b'#EXTM3U' not in content[:100]:
+                return [502,'text/plain; charset=utf-8',b'bad m3u8']
+            try: proxy=self.getProxyUrl()
+            except Exception: proxy=''
+            if not proxy:
+                return [200,'application/vnd.apple.mpegurl',content]
+            out=[]
+            for line in content.decode('utf-8','ignore').splitlines():
+                if 'URI="' in line:
+                    line=re.sub(r'URI="([^"]+)"',lambda m:'URI="'+proxy+'&action=key&url='+quote_plus(urljoin(url,m.group(1)))+'&f=key.bin"',line)
+                elif line and not line.startswith('#'):
+                    line=proxy+'&action=seg&url='+quote_plus(urljoin(url,line.strip()))+'&f=seg.ts'
+                out.append(line)
+            return [200,'application/vnd.apple.mpegurl',('\n'.join(out)+'\n').encode()]
+        return [404,'text/plain; charset=utf-8',b'bad action']
     def proxy(self, param):
         return self.localProxy(param)
     def isVideoFormat(self, url):
