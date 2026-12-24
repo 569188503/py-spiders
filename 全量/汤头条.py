@@ -1,7 +1,7 @@
 #!/usr/bin/python
 # -*- coding: utf-8 -*-
 """
-汤头条 TVBox py源 v20261224ac (接口版, 精简分类)
+汤头条 TVBox py源 v20261224ad (接口版, 精简分类只留免费)
 2026-12-24 追到底: 网页版 m.tangttiao.cc 在 Cloudflare 后按客户端指纹拦
 python 栈, 手机 HTTP 466 空响应 (https/http 都拦, VPN 开也拦), 蝴蝶插件
 原生 OkHttp 不拦所以有内容, TVBox 壳 fetch 也是 python 救不了。
@@ -17,13 +17,14 @@ featured tabId 今日头条11/最新10/日韩1/欧美2/动漫CG12/经典三级5/
 最新/国产/日韩/欧美/经典三级/动漫CG/小视频6标签/精选10板块),
 getStyle子分类不再平铺 (662个太多, 用户2026-12-24要求精简)。
 MvSearch/search真搜索。
-列表免费完整排前, 金币片排后并标金币N·试看; style/search一页30条。
+付费不要, 只留免费完整 (用户2026-12-24): 列表/搜索/合集选集全过滤
+isfree!=1或coins>0的金币片, 详情/播放遇付费片直接拒绝不给试看。
+过滤后一页太少时同板块多扫几页凑免费 (壳页码映射原始页块防重复)。
 播放: 免费片 source_240 等为正片 m3u8 (bustvg.cn CDN, auth_key 签名,
-现取不缓存); 金币片接口只给 preview 试看清单 (实测3段约16秒),
-如实标试看(金币N)不冒充正片。封面 xafakw 图床 AES-128-CBC 加密字节,
+现取不缓存)。封面 xafakw 图床 AES-128-CBC 加密字节,
 localProxy 解密出真 JPEG。纯 Python AES 兜底 (140KB 响应约1.5秒),
 Crypto/javax 存在时自动用快的。
-约束: init零网络, 不调init不崩, home静态分类+list, 诊断卡带ac版+失败原因,
+约束: init零网络, 不调init不崩, home静态分类+list, 诊断卡带ad版+失败原因,
 header dict, 线路名汤头条专线, 未成年词过滤分类/标题/搜索, 封面不内嵌。
 域名轮换 ext 传 {"host":"http://新主机"}。旧网页版19位收藏 id 不通用。
 移动关VPN直连待手机验 (接口主机境外, VM验不出移动拦不拦)。
@@ -346,7 +347,7 @@ class Spider(_Base):
     def _diag(self, msg):
         self._err = msg
         return [{'vod_id': 'diag:' + quote(msg, safe=''),
-                 'vod_name': '⚠[ac版] ' + msg, 'vod_pic': '',
+                 'vod_name': '⚠[ad版] ' + msg, 'vod_pic': '',
                  'vod_remarks': '点开看失败原因', 'vod_content': msg}]
     def _pic_url(self, it):
         pic = ''
@@ -367,17 +368,15 @@ class Spider(_Base):
         if proxy:
             return proxy + '&action=pic&url=' + quote_plus(pic) + '&f=cover.jpg'
         return pic
+    def _is_free(self, it):
+        # 只留免费完整: isfree=1 且 coins=0, 其余 (含字段缺失) 一律付费过滤
+        try: coins = int(it.get('coins') or 0)
+        except Exception: coins = 1
+        return it.get('isfree') in (1, '1', True) and coins == 0
     def _remark(self, it):
         parts = []
         if it.get('duration_str'): parts.append(str(it['duration_str']))
-        try: coins = int(it.get('coins') or 0)
-        except Exception: coins = 0
-        if it.get('isfree') in (1, '1', True):
-            parts.append('免费完整')
-        elif coins:
-            parts.append('金币%d·试看' % coins)
-        elif it.get('isfree') in (0, '0', False):
-            parts.append('试看')
+        parts.append('免费完整')
         return ' '.join(parts)
     def _cards(self, lst):
         items, seen = [], set()
@@ -387,38 +386,51 @@ class Spider(_Base):
             title = re.sub(r'\s+', ' ', html.unescape(str(it.get('title') or ''))).strip()
             if not vid or not title or vid in seen or self._banned(title):
                 continue
+            if not self._is_free(it):
+                continue  # 付费不要, 只留免费完整
             seen.add(vid)
             items.append({'vod_id': vid, 'vod_name': title,
                           'vod_pic': self._pic_url(it),
-                          'vod_remarks': self._remark(it), 'vod_content': '',
-                          '_free': 0 if (it.get('isfree') in (1, '1', True)
-                                         or not it.get('coins')) else 1})
-        # 免费完整优先, 金币试看排后 (同组保持站上顺序)
-        items.sort(key=lambda x: x.pop('_free'))
+                          'vod_remarks': self._remark(it), 'vod_content': ''})
         return items
-    def _list_api(self, path, payload, pg, expect):
-        try:
-            out = self._api(path, payload)
-        except Exception as e:
-            if pg > 1: return [], pg
-            return self._diag(str(e)), 1
-        data = out.get('data')
-        lst = data.get('list') if isinstance(data, dict) else data
-        items = self._cards(lst)
+    def _list_api(self, path, payload, pg, expect, scan=1, target=12):
+        # 过滤付费后一页免费太少: 同板块多扫 scan 个原始页凑 target 条。
+        # 壳页码 pg 映射原始页块 [(pg-1)*scan+1 .. pg*scan], 翻页不重复。
+        items, seen, more, err = [], set(), False, ''
+        for i in range(max(1, scan)):
+            raw_pg = (pg - 1) * scan + 1 + i
+            pl = dict(payload)
+            pl['page'] = raw_pg if isinstance(payload.get('page'), int) else str(raw_pg)
+            try:
+                out = self._api(path, pl)
+            except Exception as e:
+                err = str(e)
+                break
+            data = out.get('data')
+            lst = data.get('list') if isinstance(data, dict) else data
+            lst = lst if isinstance(lst, list) else []
+            for card in self._cards(lst):
+                if card['vod_id'] not in seen:
+                    seen.add(card['vod_id']); items.append(card)
+            more = len(lst) >= max(1, expect // 2)
+            if not more or len(items) >= target:
+                break
         if not items:
-            if pg > 1: return [], pg
-            return self._diag('汤头条本页无内容'), 1
-        pages = 999 if len(lst or []) >= expect else pg
-        return items, pages
+            if err and pg <= 1:
+                return self._diag(err), 1
+            if pg <= 1:
+                return self._diag('汤头条本页无免费完整内容'), (999 if more else 1)
+            return [], (999 if more else pg)
+        return items, (999 if more else pg)
     # ---- TVBox ----
     def homeContent(self, filter=False):
         classes = [{'type_id': k, 'type_name': n} for k, n in CATS]
         lst, _ = self._list_api('/pwa.php/api/MvList/recommend',
-                                self._payload(page='1', _t='1'), 1, 10)
+                                self._payload(page='1', _t='1'), 1, 10, scan=3)
         return {'class': classes, 'list': lst}
     def homeVideoContent(self):
         lst, _ = self._list_api('/pwa.php/api/MvList/recommend',
-                                self._payload(page='1', _t='1'), 1, 10)
+                                self._payload(page='1', _t='1'), 1, 10, scan=3)
         return {'list': lst}
     def _compilation_cards(self, pg):
         try:
@@ -435,7 +447,7 @@ class Spider(_Base):
             pic = str(it.get('image_url') or it.get('image') or '')
             card = {'vod_id': 'comp:%s' % it['id'], 'vod_name': title,
                     'vod_pic': self._pic_url({'thumb_cover_str': pic}),
-                    'vod_remarks': '合集·%s条' % (it.get('count') or '?'),
+                    'vod_remarks': '合集·只留免费完整',
                     'vod_content': str(it.get('date') or '')}
             items.append(card)
         if not items:
@@ -445,18 +457,18 @@ class Spider(_Base):
         pg = int(pg or 1); tid = str(tid or 'rec')
         if tid == 'rec':
             lst, pages = self._list_api('/pwa.php/api/MvList/recommend',
-                                        self._payload(page=str(pg), _t='1'), pg, 10)
+                                        self._payload(page=str(pg), _t='1'), pg, 10, scan=3)
         elif tid == 'zpc':
             lst, pages = self._list_api('/pwa.php/api/MvList/featuredzpc',
-                                        self._payload(page=str(pg), _t='1'), pg, 30)
+                                        self._payload(page=str(pg), _t='1'), pg, 30, scan=2)
         elif tid == 'feature':
             lst, pages = self._list_api('/pwa.php/api/MvList/list_feature',
-                                        self._payload(page=pg, _t=1, system_token=None), pg, 30)
+                                        self._payload(page=pg, _t=1, system_token=None), pg, 30, scan=3)
         elif tid == 'heji':
             lst, pages = self._compilation_cards(pg)
         elif tid == 'everyday':
             lst, pages = self._list_api('/pwa.php/api/topic/feature',
-                                        self._payload(page=str(pg)), pg, 3)
+                                        self._payload(page=str(pg)), pg, 3, scan=3)
         elif tid.startswith('small_'):
             lst, pages = self._list_api('/pwa.php/api/MvList/smallVideoByTag',
                                         self._payload(page=pg, size=10, limit=10,
@@ -464,14 +476,14 @@ class Spider(_Base):
         elif tid.startswith('elem') and tid[4:].isdigit():
             lst, pages = self._list_api('/pwa.php/api/element/list_more',
                                         self._payload(id=tid[4:], sort='new',
-                                                      page=str(pg)), pg, 30)
+                                                      page=str(pg)), pg, 30, scan=3)
         elif tid.startswith('tab') and tid[3:].isdigit():
             lst, pages = self._list_api('/pwa.php/api/MvList/featured',
-                                        self._payload(page=str(pg), tabId=tid[3:]), pg, 10)
+                                        self._payload(page=str(pg), tabId=tid[3:]), pg, 10, scan=3)
         elif tid.startswith('style') and tid[5:].isdigit():
             lst, pages = self._list_api('/pwa.php/api/MvList/style',
                                         self._payload(page=str(pg), size='30',
-                                                      id=tid[5:], orderBy='id'), pg, 30)
+                                                      id=tid[5:], orderBy='id'), pg, 30, scan=2)
         else:
             lst = self._diag('汤头条无此分类: %s' % tid) if pg <= 1 else []
             pages = pg
@@ -509,23 +521,20 @@ class Spider(_Base):
             if not isinstance(it, dict) or not it.get('id'): continue
             title = re.sub(r'[\s$#]+', ' ', html.unescape(str(it.get('title') or ''))).strip()
             if not title or self._banned(title): continue
-            free = it.get('isfree') in (1, '1', True) or not it.get('coins')
-            try: coins = int(it.get('coins') or 0)
-            except Exception: coins = 0
-            label = ('免费完整·' if free else '试看金币%d·' % coins) + title[:24]
-            rows.append((0 if free else 1, '%s$%s' % (label, it['id'])))
-        rows.sort(key=lambda x: x[0])
-        eps = [r[1] for r in rows] or ['暂无播放地址$diag']
+            if not self._is_free(it):
+                continue  # 付费不要
+            rows.append('免费完整·%s$%s' % (title[:24], it['id']))
+        eps = rows or ['本合集无免费完整$diag']
         pic = self._pic_url(lst[0]) if lst else ''
         return {'list': [{'vod_id': 'comp:' + cid, 'vod_name': '汤头条合集',
-                'vod_pic': pic, 'vod_remarks': '共%d条·免费完整排前' % len(rows),
-                'vod_content': '免费完整排前, 金币片为试看并已标注',
+                'vod_pic': pic, 'vod_remarks': '免费完整%d条' % len(rows),
+                'vod_content': '只留免费完整, 付费已过滤',
                 'vod_play_from': '汤头条专线', 'vod_play_url': '#'.join(eps)}]}
     def detailContent(self, ids):
         vid = str(ids[0] if ids else '')
         if vid.startswith('diag'):
             msg = unquote(vid[5:]) if vid.startswith('diag:') else (getattr(self, '_err', '') or '列表取不到')
-            return {'list': [{'vod_id': 'diag', 'vod_name': '⚠[ac版] 汤头条列表取不到',
+            return {'list': [{'vod_id': 'diag', 'vod_name': '⚠[ad版] 汤头条列表取不到',
                     'vod_pic': '', 'vod_remarks': '诊断详情', 'vod_content': msg,
                     'vod_play_from': '汤头条专线', 'vod_play_url': '暂无播放地址$diag'}]}
         if vid.startswith('comp:') and vid[5:].isdigit():
@@ -546,21 +555,19 @@ class Spider(_Base):
             return {'list': [{'vod_id': vid, 'vod_name': '⚠ 汤头条本片已过滤',
                     'vod_pic': '', 'vod_remarks': '诊断', 'vod_content': '',
                     'vod_play_from': '汤头条专线', 'vod_play_url': '暂无播放地址$diag'}]}
-        try: coins = int(det.get('coins') or 0)
-        except Exception: coins = 0
-        free = det.get('isfree') in (1, '1', True)
+        if not self._is_free(det):
+            return {'list': [{'vod_id': vid, 'vod_name': title,
+                    'vod_pic': self._pic_url(det), 'vod_remarks': '付费已过滤',
+                    'vod_content': '付费不要, 只留免费完整',
+                    'vod_play_from': '汤头条专线',
+                    'vod_play_url': '付费已过滤$diag'}]}
         eps = []
-        if free:
-            for label, field in (('正片240p', 'source_240'), ('正片480p', 'source_480'),
-                                 ('正片720p', 'source_720'), ('正片1080p', 'source_1080')):
-                if det.get(field):
-                    eps.append('%s$%s:%s' % (label, vid, field))
-            if not eps and det.get('preview_video'):
-                eps.append('正片$%s:preview_video' % vid)
-        else:
-            # 金币片接口只给试看清单 (实测3段约16秒), 如实标注不冒充正片
-            if det.get('preview_video'):
-                eps.append('试看(金币%d)$%s:preview_video' % (coins, vid))
+        for label, field in (('正片240p', 'source_240'), ('正片480p', 'source_480'),
+                             ('正片720p', 'source_720'), ('正片1080p', 'source_1080')):
+            if det.get(field):
+                eps.append('%s$%s:%s' % (label, vid, field))
+        if not eps and det.get('preview_video'):
+            eps.append('正片$%s:preview_video' % vid)
         if not eps:
             eps.append('暂无播放地址$diag')
         tags = str(det.get('tags') or '')
@@ -584,6 +591,8 @@ class Spider(_Base):
             det = self._detail(vid)  # 现取 auth_key 签名, 不缓存旧地址
         except Exception:
             return {'parse': 0, 'url': '', 'header': {}}
+        if not self._is_free(det):
+            return {'parse': 0, 'url': '', 'header': {}}  # 付费不要, 不给试看
         url = ''
         if field and det.get(field):
             url = str(det[field])
