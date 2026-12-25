@@ -4469,7 +4469,7 @@ def _hg_fallback_play_model(vid):
     return {"_hg_fallback_plain": url, "_hg_fallback_total": total,
             "_hg_fallback_head": head,
             "video_list": [{"main_url": url, "backup_url": url,
-                            "definition": "720p", "gear_des_key": "1:normal"}]}
+                            "definition": "360p", "gear_des_key": "1:normal"}]}
 
 
 def _video_model_rotating(video_id: str, config: Mapping[str, Any]) -> dict[str, Any]:
@@ -4495,17 +4495,23 @@ def _video_model_rotating(video_id: str, config: Mapping[str, Any]) -> dict[str,
         try:
             _f_dol = _ex.submit(_hg_dolphin_video_tab, video_id)
             _f_fb = _ex.submit(_hg_fallback_play_model, video_id)
-            # ak版: 先成功先得, 不再等dolphin空完才用已到手的fallback
-            _names = {_f_dol: "dolphinTab", _f_fb: "fallbackPlay"}
-            for _fut in concurrent.futures.as_completed(
-                    [_f_dol, _f_fb], timeout=25):
-                try:
-                    return _fut.result()
-                except Exception as err:
-                    last_err = err
-                    tried.append("%s:%s" % (_names[_fut], _hg_err_code(err)))
-                    _hg_diag("sign", "miss", api=_names[_fut],
-                             code=_hg_err_code(err), ms=_hg_ms(started))
+            # am版: 高清优先。ak先成功先得导致fallback(360x640)永远抢先,
+            # dolphin全档(1080/720/540/480/360)没机会。fallback并行备好,
+            # 先等dolphin最多10秒, 命中用全档, 失败/超时才用fallback。
+            try:
+                return _f_dol.result(timeout=10)
+            except Exception as err:
+                last_err = err
+                tried.append("dolphinTab:%s" % _hg_err_code(err))
+                _hg_diag("sign", "miss", api="dolphinTab",
+                         code=_hg_err_code(err), ms=_hg_ms(started))
+            try:
+                return _f_fb.result(timeout=15)
+            except Exception as err:
+                last_err = err
+                tried.append("fallbackPlay:%s" % _hg_err_code(err))
+                _hg_diag("sign", "miss", api="fallbackPlay",
+                         code=_hg_err_code(err), ms=_hg_ms(started))
         finally:
             _ex.shutdown(wait=False)
     else:
@@ -10760,6 +10766,15 @@ class Spider(_BaseSpider):
                     play_url.insert(0, "#".join(_eps_all))
                     _hg_diag("detail", "chain", sid=sid, seasons=len(play_url) - 1,
                              eps=len(_eps_all))
+                    # am版: 高清档全列。全季连播补720/540/480/360各一条,
+                    # 用户自己选档(1080超清在最前默认)。
+                    _vids_all = [e.rsplit(":", 1)[-1] for e in _eps_all]
+                    for _q, _qn in (("720", u"高清"), ("540", u"标准"),
+                                    ("480", u"流畅"), ("360", u"极速")):
+                        play_from.append(u"全季连播 %s" % _qn)
+                        play_url.append("#".join(
+                            "%d%s%s%s:%s" % (i + 1, "$", EPISODE_PREFIX, _q, v)
+                            for i, v in enumerate(_vids_all)))
         if not play_from:
             # 单季：沿用模板五档画质线路，原样不动
             for q, line_name in _HG_QUALITY_LINES:
