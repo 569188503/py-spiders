@@ -3844,16 +3844,17 @@ def _hg_pb_register():
     now = int(time.time() * 1000)
     cdid = str(_uuid.uuid4())
     header = {
-        "display_name": "红果免费短剧", "update_version_code": 73932,
-        "manifest_version_code": 73932, "app_version_minor": "7.3.9.32",
-        "aid": 8662, "channel": "update_64", "package": "com.phoenix.read",
-        "app_version": "7.3.9.32", "version_code": 73932,
+        # ap: 注册画像对齐上游VendorConstants+DeviceRegister(74332/xiaomi档案)
+        "display_name": "红果免费短剧", "update_version_code": 74332,
+        "manifest_version_code": 74332, "app_version_minor": "7.4.3.32",
+        "aid": 8662, "channel": "xiaomi_8662_64", "package": "com.phoenix.read",
+        "app_version": "7.4.3.32", "version_code": 74332,
         "sdk_version": "3.7.0-rc.34-fanqie-xiaoshuo", "sdk_target_version": 29,
-        "git_hash": "3a88f4e", "os": "Android", "os_version": "16", "os_api": 36,
-        "device_model": "25053RT47C", "device_brand": "Redmi",
-        "device_manufacturer": "Redmi", "cpu_abi": "arm64-v8a",
-        "release_build": "b5e187f", "density_dpi": 520,
-        "display_density": "mdpi", "resolution": "1280x2772", "language": "zh",
+        "git_hash": "3a88f4e", "os": "Android", "os_version": "14", "os_api": 34,
+        "device_model": "23127PN0CC", "device_brand": "Xiaomi",
+        "device_manufacturer": "Xiaomi", "cpu_abi": "arm64-v8a",
+        "release_build": "b5e187f", "density_dpi": 460,
+        "display_density": "mdpi", "resolution": "1200x2670", "language": "zh",
         "timezone": 8, "access": "wifi", "not_request_sender": 0,
         "carrier": "CHINA MOBILE", "mcc_mnc": "46000",
         "rom": "eng.root.20231116.160340", "rom_version": "W528JS release-keys",
@@ -3880,9 +3881,9 @@ def _hg_pb_register():
     body = (bytes.fromhex("746305100000") + random32
             + _hg_aes_cbc_encrypt(derived[:16], derived[16:32], plaintext))
     resp = requests.post(_HG_PB_REGISTER_URL, data=body, timeout=8, headers={
-        "User-Agent": "com.phoenix.read/72232 (Linux; U; Android 16; zh_CN; "
-                      "25053RT47C; Build/BP2A.250605.031.A3)",
-        "Accept": "application/json",
+        "User-Agent": "com.phoenix.read/73932 (Linux; U; Android 14; zh_CN; "
+                      "23127PN0CC; Build/UKQ1.230804.001; Cronet/TTNetVersion:8d40f833 "
+                      "2026-03-03 QuicVersion:21ac1950 2025-11-18)",
         "Content-Type": "application/octet-stream;tt-data=a",
         "log-encode-type": "gzip", "x-ss-dp": "8662",
         "x-ss-req-ticket": str(now), "x-vc-bdturing-sdk-version": "4.0.3.cn",
@@ -4431,12 +4432,12 @@ def _hg_dolphin_video_tab_once(vid, dev):
             if isinstance(j, Mapping) and str(j.get("Code", j.get("code", 0))) == "0":
                 model = _hg_pb_model_of(j.get("data"), vid, single=False)
         if model and model.get("video_list"):
-            _hg_diag("sign", "hit", api="dolphinTab", sign="v5",
+            _hg_diag("sign", "hit", api="ap74532", sign="v5",
                      host=urlparse(host).netloc)
             return model
         last_err = HongguoPluginError("dolphin video_tab 空响应 HTTP %s" % resp.status_code,
                                       code="HG_E_SIGN_REJECTED")
-        _hg_diag("sign", "miss", api="dolphinTab", sign="v5",
+        _hg_diag("sign", "miss", api="ap74532", sign="v5",
                  host=urlparse(host).netloc, code="HG_E_SIGN_REJECTED")
         break  # an版: 空响应是身份/IP级判空, 换主机无意义, 省时间给currentApp
     raise last_err or HongguoPluginError("dolphin video_tab 空响应",
@@ -4461,47 +4462,449 @@ def _hg_dolphin_video_tab(vid):
 
 
 
-# ===== ao版 2026-12-25 v5现行门(上游hongguoTV 2026-11-23实测) =====
-# 此前链只有海豚明文身份+73932 tab: 明文身份信任低、约一半号永久坏,
-# 且设备档案/空体签名都与现行门对不上, 手机永远落360 fallback。
-# 现行门: ttEncrypt注册身份 + 74332/vivo/PGT-AN10完整档案,
-# player/v1 gzip POST先, tab GET(空体MD5签名)后; 好号持久复用,
-# 无好号时并行注册3个身份竞速(坏号约一半), 命中者存为好号。
-_HG_V5_PROFILE = [
-    ("device_platform","android"),("os","android"),("ssmix","a"),
-    ("channel","vivo_8662_64"),("aid","8662"),("app_name","novelread"),
-    ("version_code","74332"),("version_name","7.4.3.32"),
-    ("manifest_version_code","74332"),("update_version_code","74332"),
-    ("resolution","1920*1080"),("dpi","280"),("device_type","PGT-AN10"),
-    ("device_brand","HONOR"),("language","zh"),("os_api","31"),
-    ("os_version","12"),("ac","wifi"),("host_abi","arm64-v8a"),
-    ("dragon_device_type","phone"),("pv_player","74332"),
-    ("compliance_status","0"),("need_personal_recommend","1"),
-    ("player_so_load","1"),("is_android_pad_screen","0"),
-]
-_HG_V5_TAB_UA = ("com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; "
-                 "25053RT47C; Build/BP2A.250605.031.A3; "
-                 "Cronet/TTNetVersion:04657795 2026-01-23 "
-                 "QuicVersion:c67e9834 2025-09-08)")
-_HG_V5_MODEL_UA = ("com.phoenix.read/73932 (Linux; U; Android 12; "
-                   "zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)")
 
-def _hg_v5_values(ident):
-    v = dict(_HG_V5_PROFILE)
-    v["cdid"] = ident["cdid"]; v["iid"] = ident["iid"]
-    v["device_id"] = ident["device_id"]
-    # 档案顺序: cdid在ssmix后、iid/device_id在末尾(profile.json序)
-    ordered = {}
-    for k, val in _HG_V5_PROFILE:
-        ordered[k] = val
-        if k == "ssmix":
-            ordered["cdid"] = ident["cdid"]
-    ordered["iid"] = ident["iid"]; ordered["device_id"] = ident["device_id"]
-    return ordered
+# ===== ap版 2026-12-25 74532现行画像(上游hongguoTV 2026-12-18) =====
+# ao根因: 74332/vivo/PGT-AN10旧画像+旧medusa(field21=377)被站方判空,
+# 上游注释明说该画像回200+0字节。现行: 74532/Redmi/update_64查询画像
+# 与medusa field21=312、v04.10.03常量成对; 路由 video_model扁平gzip ->
+# multi_video_model/v1/ -> video_tab GET。签名移植PlaybackV5Signer/Aes。
+_HG_AP_MAGIC = bytes.fromhex("2d4b4fca49750d433fb5ae2c226dcc56")
+_HG_AP_LICENSE = "646637794"
+_HG_AP_SIGNKEY = bytes.fromhex("b23c2a470a20d105dc3f8c4438f8272ed46d6c89ffdcdedd5108698d26e9489d")
+_HG_AP_SBOX = bytes.fromhex("53290fe9e51f316f90f74a7e034d367784ab49237cd0135cdc632c322fd3be0e2624a417ecd9151a7ff64f60730a87f9445ec6ada2f865d22b696c4188f24c0df37b75510b939f6bc2fe6883e68bc8c722181ba0bdb08c9871b50c9a16b46eea8eed20ba4b8a14e0fcf1468dbbef05a93e5a9d7dcf06898635c1fd99f5de287a80c594daaab19b6279fbd75070cb52eb2555c456e39e7839853874e2f0013ac0b64742d8ca10e4b79c955de8b843ce4ed464a6a72ed508091c92e7b3eedd1e1dd12afac321618fa3d65f9167c982f43d66a53c6a1997585b346dbf9672ff37cdbc073b2dae11453304df00815476b2a13fccdb30b957a8acafe127400248591238922563e36406d37a24100b7902a028044e218453c2a399199c9d13dc40c55ba67e502273850ebdc1a2e2188b8f2d9e3cb909b8c46a2a9f4a6dd93007eafa65b7b3a881aa908cc74f0ad76bbbb58617c37012ca05a469fd44e62eecf1e4272ce860c0ae5eadf99b20d8f0234174006f3f110d7657d01645d4eff8f71471cbfe1cb2f52648727bf3c9de55153e031b4d61757db63dbf7782eeafe9018a8891362fb14759ac32bab03b349aeb5a377c5156be4c8dfbe13a684bda39cf836697c894545fe0f2491acea9fc6252f4ff1e0fe72bd2df6e67a7f635e5bcc6d1a5dd951d89960887a18eb40c785cdb1f80ed42299333ab98cdd67f316cd54346585dccd759fb722789b08807cc0fda293f7e5e1819bb0353517020b31d3d00374952bea2c421e862040a9ec892a05b266b7a0d0cc316f483b81af39715657ffe32ad8de0c13077646035236ee5363e5f900e9a7cf850a81cd9960b6df73317226f99eaa6fff15cec34acb98246639b918ab2851466a7cdfc4ad1b52c2ae95a58d3734e47ddd5b7560193f644ef9c408b7dee39b4d6aabf4de761e3252d4c7ba3843187745d55e6a5db05d42b45caed43c0c5d0b64bfa9d94a4a9d8f2f0e1a108dcfd288fd2bc1fc7bd675412138169cb09249875ba3b68cfb11180afae104fc9789571c6dfce02413886796ae21e3c488cc21b9f423a066c2eabf98e2fdeeb5776e4f5d09a515ba58cbbab3e37b09fd4f6d9244df80512e84cd7956be301cf64f1429d58577cc241f3a2c655144f81aaf95a4e108da894b38970561ae9002619fbbac91fa922ed202bfc62cb08e0de2a7f3631435f8b47c8a3c563b4db4071ce74c46da6fa696a9e282d1e825d663b93bfd56c48dce1884bb10fccea063929f746443fd830a4232e53da21a1f2d1bdfebc3a02c10a1b8ad31d04fd616590d272ac737e98eb33af60528716bee78ec0ee8699031177277d9cff32542c67caf5f44591681335ae0e178f3409a7803db83892dde5b9b7f0c750e24aef077badd678a09b850b84ec1597e4963cb5e675df1c0d6fb618496ecd76c35c798325590c2fb27a5e")
+_HG_AP_HASHTABLE = [0xebb64faf,0x7aadcc2,0xcf3187bf,0xe01138ff,0x6d0bfcff,0x5a30a3be,0xb41ad638,0x34180eb8,0xf233eb6f,0xb1a584cc,0xccc30dc7,0x47d1db51,0xd55653de,0x70a84fa1,0x57473c12,0xf76f0288,0x2c077f0a,0xda0dcad0,0xfbb86f6c,0xfdc4cf00,0x688a020d,0xe676c6a6,0x8cd6338b,0x1a3c8d0e,0xcce8b06b,0x6ad0ed0b,0xa0522717,0xdc71ac83,0x2285db71,0xd5b4dda6,0x736f8650,0x6560306c,0x617ce2a6,0xe423417e,0xa40e143,0x544e4032,0x88dffb2a,0x716c1ae0,0x4c467a88,0x5b23bb3,0xe1d0b866,0xbaa3dcb8,0xae3374d3,0xc3381a50,0x1702f75b,0xfe6da368,0xf0b4cf48,0x4e0ffbb8,0x72aad10d,0x26c53a3d,0xf2bce0f6,0xb4557581,0x4a257fdd,0x8c3182a2,0xab0b3b86,0x3d5dfb14,0x4f103634,0xd37b52d7,0x444eff16,0xeb0a33d1,0x6ca86f6e,0x284ba7,0x8387cfa,0x5fb37586]
+_HG_AP_STARTED = int(time.time() * 1000)
+_HG_AP_NONCE = base64.b64encode(os.urandom(18)).decode().replace("+", "-").replace("/", "_").rstrip("=")
+_HG_AP_UA = ("com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; "
+             "Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 "
+             "QuicVersion:c67e9834 2025-09-08)")
+_HG_AP_PROFILE = [
+    ("aid","8662"),("app_name","novelread"),("version_code","74532"),
+    ("version_name","7.4.5.32"),("update_version_code","74532"),
+    ("manifest_version_code","74532"),("os","android"),("ssmix","a"),
+    ("channel","update_64"),("device_platform","android"),
+    ("device_type","25053RT47C"),("device_brand","Redmi"),
+    ("os_version","16"),("os_api","36"),("ac","wifi"),("language","zh"),
+    ("host_abi","arm64-v8a"),
+]
+
+def _ap_u32(x):
+    return x & 0xFFFFFFFF
+
+def _ap_rol(x, n):
+    n &= 31
+    x = _ap_u32(x)
+    return _ap_u32((x << n) | (x >> (32 - n))) if n else x
+
+def _ap_ror(x, n):
+    n &= 31
+    x = _ap_u32(x)
+    return _ap_u32((x >> n) | (x << (32 - n))) if n else x
+
+def _ap_le32(n):
+    return struct.pack("<I", _ap_u32(n))
+
+def _ap_be32(n):
+    return struct.pack(">I", _ap_u32(n))
+
+def _ap_varint(n):
+    out = bytearray()
+    while n > 127:
+        out.append((n & 127) | 128); n >>= 7
+    out.append(n)
+    return bytes(out)
+
+def _ap_proto(fields):
+    out = bytearray()
+    for tag, value, typ in fields:
+        if typ == "sint":
+            n = int(value)
+            out += _ap_varint(tag << 3)
+            out += _ap_varint(-n * 2 - 1 if n < 0 else n * 2)
+        elif typ == "float":
+            out += _ap_varint((tag << 3) | 5)
+            out += struct.pack("<f", float(value))
+        else:
+            b = value if isinstance(value, (bytes, bytearray)) else str(value).encode()
+            if b:
+                out += _ap_varint((tag << 3) | 2)
+                out += _ap_varint(len(b)); out += b
+    return bytes(out)
+
+def _ap_f(tag, value, typ="string"):
+    return (tag, value, typ)
+
+def _ap_get_iv(initial, data):
+    value = _ap_u32(initial)
+    for i, d in enumerate(data):
+        if i % 2 == 0:
+            value = _ap_u32((value >> 4) ^ value ^ _ap_u32(value << 6) ^ d)
+        else:
+            value = _ap_u32(~((value >> 7) ^ value ^ _ap_u32(d | _ap_u32(value << 12))))
+    return value
+
+def _ap_iv(query, body_md5, ts):
+    return _ap_get_iv(_ap_get_iv(_ap_get_iv(0x20230928, query), body_md5), _ap_le32(ts))
+
+def _ap_sum_md5(data):
+    check = 0x20220420
+    for i in range(12):
+        temp = _ap_u32((check >> (3 if i % 2 == 0 else 5)) ^ check)
+        if i % 2 == 0:
+            check = _ap_u32(data[i] ^ _ap_u32(check << 7))
+        else:
+            check = _ap_u32(~_ap_u32(data[i] | _ap_u32(check << 11)))
+        check = _ap_u32(check ^ temp)
+    return _ap_u32((check | 4) ^ 0x1000000)
+
+def _ap_hash_f13(query, body_md5, ts):
+    iv_v = _ap_iv(query, body_md5, ts)
+    if iv_v & 15 != 12:
+        raise HongguoPluginError("ap签名分支不支持", code="HG_E_SIGN_REJECTED")
+    iv1 = 0x9d4a97c2
+    count = _ap_u32(iv1 + ts)
+    # Kotlin Int加法溢出: count按有符号再参与ror(count+1)/(count+2)
+    scount = count - 0x100000000 if count >= 0x80000000 else count
+    tt = [_ap_ror(x, (scount + 1) & 255) for x in _HG_AP_HASHTABLE]
+    shift = (scount + 2) & 7
+    pad = bytes((((x | (x << 8)) >> shift) & 255) for x in (0xfa, 0x45, 0x61, 0xd7))
+    data = query + body_md5 + _ap_le32(ts) + pad + bytes.fromhex("00000000000001a0")
+    di = [struct.unpack(">I", data[i:i+4])[0] for i in range(0, len(data), 4)]
+    for i in range(112):
+        x = di[i + 1]; y = di[i + 14]
+        di.append(_ap_u32(di[i] + di[i + 9] +
+                  (_ap_rol(x, 14) ^ _ap_rol(x, 25) ^ (x >> 3)) +
+                  (_ap_rol(y, 13) ^ _ap_rol(y, 15) ^ (y >> 10))))
+    initial = [_ap_ror(x, scount) for x in
+               (0x7aba4fc8, 0x67166507, 0x6403fa00, 0x340f512f, 984304912,
+                3005047866, 2874125293, 2152413264)]
+    chosen = [96, 1, 3, 4, 0, 6, 5, 2, 0, 7, 7]
+    d = list(initial)
+    for i in range(chosen[0]):
+        base = _ap_u32(iv1 + i)
+        sbase = base - 0x100000000 if base >= 0x80000000 else base
+        n1 = _ap_u32(((d[chosen[3]] ^ d[chosen[4]]) & d[chosen[1]]) ^ d[chosen[3]])
+        n2 = _ap_u32(_ap_rol(d[chosen[1]], 26) ^ _ap_rol(d[chosen[1]], 21) ^ _ap_rol(d[chosen[1]], 7))
+        n4 = _ap_u32(di[sbase & 127] + n1 + n2 + tt[sbase & 63] + d[chosen[5]])
+        n5 = _ap_u32(_ap_rol(d[chosen[2]], 30) ^ _ap_rol(d[chosen[2]], 19) ^ _ap_rol(d[chosen[2]], 10))
+        n6 = _ap_u32((d[chosen[2]] & d[chosen[6]]) | ((d[chosen[2]] | d[chosen[6]]) & d[chosen[7]]))
+        old = d[chosen[9]]; last = d[7]
+        for k in range(7, 0, -1):
+            d[k] = d[k - 1]
+        d[0] = last
+        d[chosen[10]] = _ap_u32(n5 + n6 + n4)
+        d[chosen[8]] = _ap_u32(old + n4)
+    ret = b"".join(_ap_be32(_ap_u32(d[i] + initial[i])) for i in range(8))
+    folded = bytes(ret[i] ^ ret[i + 16] for i in range(16))
+    return folded + _ap_le32(_ap_sum_md5(folded) | 0x20)
+
+def _ap_xmxor(data, key):
+    enc = [0] * len(data)
+    for i in range(len(data)):
+        at = (i * 4) & 28; d0 = key[at]; d1 = key[at + 1]; v = data[i]
+        d2 = ((((v << 4) | (v >> 4)) & 255) + d0) & 0xFFFFFFFF
+        d2 = _ap_u32(~d2) ^ d1
+        d2 = (((d2 & 255) << 3) | ((d2 & 255) >> 5)) & 255
+        d2 = (d2 + d1) & 255; d2 = (d2 ^ d0) & 255
+        enc[len(data) - i - 1] = (~d2) & 255
+    last = enc[-1] ^ enc[-2]; first = enc[0]
+    enc[0] = ((~last) + first) & 255
+    enc[1] = ((enc[0] ^ enc[-1] ^ 254) + enc[1]) & 255
+    enc[2] = (enc[2] + ((last - first) ^ (((enc[1] << 3) | (enc[1] >> 5)) & 255) ^ 2)) & 255
+    for i in range(len(enc) - 4):
+        temp = (((enc[i+2] << 3) | (enc[i+2] >> 5)) & 255) ^ enc[i+1] ^ (i + 3)
+        enc[i+3] = ((~temp) + enc[i+3]) & 255
+    enc[-1] = enc[-1] ^ enc[-2]
+    enc[0] = ((enc[0] ^ enc[1]) + sum(enc[1:])) & 255
+    return bytes(enc)
+
+class _ApAes:
+    def __init__(self, key, ts):
+        word = ts & 3
+        self.box = list(_HG_AP_SBOX[word * 256:(word + 1) * 256])
+        self.con = [(2,0,3,1),(1,3,2,0),(3,2,1,0),(2,3,1,0)][word]
+        self.order = [(0,9,14,15,4,13,2,7,8,1,6,3,12,5,10,11),
+                      (0,9,14,11,4,13,2,3,8,1,6,15,12,5,10,7),
+                      (0,9,14,3,4,13,2,15,8,1,6,11,12,5,10,7),
+                      (0,9,14,15,4,13,2,3,8,1,6,11,12,5,10,7)][word]
+        self.wire = (6,5,3,4,2,7,1,0); self.compact = (1,7,3,6,2,0,4,5)
+        initial = (0xbbb5de72,0xd4638d5b,0x92a5f73b,0x89f8a1c9)[word]
+        seed = _ap_le32(initial) * 4
+        expanded = [seed[i] ^ key[i % len(key)] for i in range(16)] + [0] * 32
+        rounds = 8
+        for i in range(4, 12):
+            at = 4 * (i - 1)
+            a,b,c,dd = expanded[at],expanded[at+1],expanded[at+2],expanded[at+3]
+            if i & 3 == 0:
+                # Kotlin initial有符号右移
+                si = initial - 0x100000000 if initial >= 0x80000000 else initial
+                t = ((si >> (rounds & 24)) ^ self.box[b]) & 255
+                b = self.box[c]; c = self.box[dd]; dd = self.box[a]; a = t
+            rounds += 2
+            expanded[at+4] = a ^ expanded[at-12]; expanded[at+5] = b ^ expanded[at-11]
+            expanded[at+6] = c ^ expanded[at-10]; expanded[at+7] = dd ^ expanded[at-9]
+        self.keys = [expanded[i*4:i*4+4] for i in range(12)]
+    def _block(self, value):
+        rows = [[value[i*4+j] for j in range(4)] for i in range(4)]
+        def add_con(off):
+            for i in range(4):
+                for j in range(4):
+                    rows[i][j] ^= self.keys[off+i][self.con[j]]
+        add_con(0)
+        for rnd in (1, 2):
+            for i in range(4):
+                for j in range(4):
+                    rows[i][j] = self.box[rows[i][j]]
+            before = [r[:] for r in rows]
+            for i in range(4):
+                rows[i] = before[self.con[i]][:]
+            flat = [x for r in rows for x in r]
+            for i in range(16):
+                rows[i//4][i%4] = flat[self.order[i]]
+            if rnd == 1:
+                for i in range(4):
+                    old = rows[i][:]
+                    rows[i] = [old[self.con[j]] for j in range(4)]
+                def xt(x):
+                    return ((x << 1) ^ (0x1b if x & 128 else 0)) & 255
+                for i in range(4):
+                    t = rows[0][i] ^ rows[1][i] ^ rows[2][i] ^ rows[3][i]; u = rows[0][i]
+                    rows[0][i] = rows[0][i] ^ t ^ xt(rows[0][i] ^ rows[1][i])
+                    rows[1][i] = rows[1][i] ^ t ^ xt(rows[1][i] ^ rows[2][i])
+                    rows[2][i] = rows[2][i] ^ t ^ xt(rows[2][i] ^ rows[3][i])
+                    rows[3][i] = rows[3][i] ^ t ^ xt(rows[3][i] ^ u)
+            add_con(rnd * 4)
+        for i in range(4):
+            for j in range(4):
+                rows[i][j] ^= self.keys[4+i][j]
+        return bytes(x for r in rows for x in r)
+    def encrypt(self, source, iv):
+        def src(at):
+            return source[at] if 0 <= at < len(source) else 0
+        plain = bytearray(32)
+        for i in range(31):
+            for j in range(8):
+                plain[i] |= ((src(i*8+j) >> self.wire[j]) & 1) << self.compact[j]
+        plain[31] = 1
+        first = self._block(bytes(plain[i] ^ iv[i] for i in range(16)))
+        key = first + self._block(bytes(plain[16+i] ^ first[i] for i in range(16)))
+        out = bytearray(source)
+        for i in range(31):
+            for j in range(8):
+                at = i*8+j
+                if 0 <= at < len(out):
+                    out[at] = (out[at] & (~(1 << self.wire[j]) & 255)) | \
+                              (((key[i] >> self.compact[j]) & 1) << self.wire[j])
+        return bytes([key[-1]]) + bytes(out)
+
+def _ap_rand32():
+    return struct.unpack("<I", os.urandom(4))[0]
+
+def _ap_medusa(url, body, ts, who):
+    query = _HG_PROFILE_NS["_sm3"](url.split("?", 1)[1].encode())
+    body_md5 = hashlib.md5(body).digest() if body is not None else bytes(16)
+    f13 = _ap_hash_f13(query, body_md5, ts)
+    flags = bytes(8)
+    def v(k, fb):
+        return str(who.get(k) or fb)
+    version = v("version_name", "7.4.5.32")
+    device_info = _ap_proto([
+        _ap_f(1,1,"sint"), _ap_f(2,2,"sint"), _ap_f(3,"8662"),
+        _ap_f(4, v("device_id","0")), _ap_f(5,_HG_AP_NONCE),
+        _ap_f(6,"!noperm!"), _ap_f(7,"!notset!"), _ap_f(12,"Asia/Shanghai,8"),
+        _ap_f(13,"zh_CN"), _ap_f(22, v("os_version","16")),
+        _ap_f(25,_HG_AP_STARTED,"sint"), _ap_f(30, v("device_type","25053RT47C")),
+        _ap_f(31, v("device_brand","Redmi")), _ap_f(32, v("device_type","25053RT47C")),
+        _ap_f(34, v("device_brand","Redmi")), _ap_f(36, v("host_abi","arm64-v8a")),
+    ])
+    env = _ap_proto([_ap_f(6,"v04.10.03.04-bugfix"), _ap_f(8, v("channel","update_64")),
+                     _ap_f(12, device_info), _ap_f(14, version)])
+    message = _ap_proto([
+        _ap_f(1,_HG_AP_MAGIC), _ap_f(2,5,"sint"), _ap_f(3,_ap_rand32(),"sint"),
+        _ap_f(4,"8662"), _ap_f(5, v("device_id","0")), _ap_f(6,_HG_AP_LICENSE),
+        _ap_f(7,version), _ap_f(8,"v04.10.03-ml-android"), _ap_f(9,0x040a0300,"sint"),
+        _ap_f(10,flags), _ap_f(12,ts,"sint"), _ap_f(13,f13), _ap_f(14,query[:6]),
+        _ap_f(15,_ap_proto([_ap_f(1,1,"sint"),_ap_f(2,1,"sint"),_ap_f(3,1,"sint"),_ap_f(5,1,"sint")])),
+        _ap_f(17,ts,"sint"), _ap_f(20,"none"), _ap_f(21,312,"sint"), _ap_f(23,env),
+        _ap_f(24,'{"cmr":16777216,"cmr2":16777216,"un_h":11,"vpn":0,"kd":0,"dyn":"","do":1,"tk":true}'),
+    ])
+    nonce = _ap_rand32()
+    key = _HG_AP_SIGNKEY
+    hash_ = _HG_PROFILE_NS["_sm3"](key + _ap_le32(nonce) + key)
+    high = (nonce >> 16) & 255
+    seed = _ap_le32(_ap_u32(~(((high << 11) | (nonce >> 24)) ^ (high >> 5) ^ high)))
+    transformed = bytearray((flags + _ap_xmxor(message, hash_))[::-1])
+    for i in range(len(transformed)):
+        transformed[i] ^= seed[(~i) & 3]
+    check = 0x18000001 | ((query[0] & 63) << 14) | ((f13[0] & 63) << 8)
+    packed = (bytes([0xca]) + _ap_le32(_ap_rand32()) + _ap_le32(check) +
+              bytes(transformed) + bytes([(nonce >> 16) & 255, (nonce >> 24) & 255]))
+    encrypted = _ApAes(hashlib.md5(key[:16]).digest(), ts).encrypt(
+        packed, hashlib.md5(key[16:32]).digest())
+    prefix = bytearray(_ap_le32(5) + _HG_AP_MAGIC)
+    for i in range(len(prefix)):
+        prefix[i] ^= _ap_le32(ts)[i & 3]
+    return base64.b64encode(bytes(prefix) + bytes([nonce & 255, (nonce >> 8) & 255, 0, 1]) + encrypted).decode()
+
+def _ap_helios(ts):
+    random_ = _ap_rand32()
+    ascii_ = hashlib.md5(_ap_le32(random_) + b"8662").hexdigest().encode()
+    words = [struct.unpack("<q", ascii_[i*8:i*8+8])[0] for i in range(4)]
+    mask = (1 << 64) - 1
+    def ror64(x, n):
+        x &= mask
+        return ((x >> n) | (x << (64 - n))) & mask
+    table = [words[0] & mask]
+    b0 = words.pop(0) & mask; b8 = words.pop(0) & mask
+    words = [w & mask for w in words]
+    for i in range(34):
+        x8 = _ap_u32(0) | (((ror64(b8, 8) + b0) & mask) ^ i)
+        words.append(x8); x8 = x8 ^ ror64(b0, 61); table.append(x8); b0 = x8; b8 = words.pop(0)
+    text = ("%d-%s-8662" % (ts, _HG_AP_LICENSE)).encode()
+    padding = 16 - len(text) % 16
+    data = text + bytes([padding]) * padding
+    output = _ap_le32(random_)
+    for at in range(0, len(data), 16):
+        a = struct.unpack("<Q", data[at:at+8])[0]
+        b = struct.unpack("<Q", data[at+8:at+16])[0]
+        for i in range(34):
+            b = table[i] ^ ((a + ror64(b, 8)) & mask)
+            a = b ^ ror64(a, 61)
+        output += struct.pack("<Q", a & mask) + struct.pack("<Q", b & mask)
+    return base64.b64encode(output).decode()
+
+def _ap_encode_part(value):
+    # URLEncoder: alnum . - * _ 保留, 空格+, 其余%XX; 再 +->%20, %7E->~
+    out = []
+    for ch in str(value):
+        if ch.isalnum() and ord(ch) < 128 or ch in ".-*_":
+            out.append(ch)
+        elif ch == " ":
+            out.append("%20")
+        else:
+            for b in ch.encode():
+                out.append("%%%02X" % b)
+    return "".join(out).replace("%7E", "~")
+
+def _ap_sign(base, values, body):
+    now = int(time.time() * 1000)
+    ts = now // 1000
+    body_md5 = hashlib.md5(body).digest() if body is not None else bytes(16)
+    for offset in range(1024):
+        vals = dict(values)
+        vals["_rticket"] = str(now + offset)
+        query = "&".join("%s=%s" % (_ap_encode_part(k), _ap_encode_part(v))
+                         for k, v in vals.items())
+        qsm3 = _HG_PROFILE_NS["_sm3"](query.encode())
+        if _ap_iv(qsm3, body_md5, ts) & 15 != 12:
+            continue
+        url = base + "?" + query
+        headers = {"x-khronos": str(ts), "x-helios": _ap_helios(ts),
+                   "x-medusa": _ap_medusa(url, body, ts, vals)}
+        if body is not None:
+            headers["Content-Type"] = "application/json; charset=utf-8"
+            headers["x-ss-stub"] = hashlib.md5(body).hexdigest().upper()
+        return url, headers
+    raise HongguoPluginError("ap签名生成失败", code="HG_E_SIGN_REJECTED")
+
+def _hg_ap_values(ident):
+    vals = dict(_HG_AP_PROFILE)
+    vals["iid"] = ident["iid"]; vals["device_id"] = ident["device_id"]
+    vals["cdid"] = ident["cdid"]
+    return vals
+
+def _hg_ap_parse(resp, vid, single):
+    if resp.status_code != 200 or not (resp.content or b"").strip():
+        return None
+    try:
+        j = resp.json()
+    except Exception:
+        return None
+    if not isinstance(j, Mapping) or str(j.get("Code", j.get("code", 0))) != "0":
+        return None
+    model = _hg_pb_model_of(j.get("data"), vid, single=single)
+    if model and (model.get("video_list") or model.get("fallback_api")):
+        return model
+    return None
+
+def _hg_v5_once(vid, ident):
+    import gzip as _gzip
+    values = _hg_ap_values(ident)
+    # 1) 官方现行 video_model/v1 扁平gzip体
+    payload = {"video_id": str(vid), "video_id_type": 0, "device_level": 4,
+               "need_all_video_definition": True, "need_mp4_align": False,
+               "use_os_player": False, "video_platform": 1024, "source": 4,
+               "from_video_id": ""}
+    body = _gzip.compress(json.dumps(payload, separators=(",", ":")).encode())
+    for host in ("api5-normal-sinfonlinea.fqnovel.com",):
+        try:
+            url, sig = _ap_sign("https://" + host + "/novel/player/video_model/v1/",
+                                values, body)
+            headers = {"User-Agent": _HG_AP_UA, "Accept": "application/json",
+                       "Content-Encoding": "gzip"}
+            headers.update(sig)
+            resp = requests.post(url, headers=headers, data=body, timeout=7,
+                                 allow_redirects=False)
+            model = _hg_ap_parse(resp, vid, single=True)
+            if model:
+                _hg_diag("sign", "hit", api="apVideoModel", sign="v5-74532", host=host)
+                return model
+        except Exception:
+            continue
+    # 2) multi_video_model/v1/ gzip
+    payload2 = {"biz_param": {"detail_page_version": 0, "device_level": 1,
+                "disable_digg_stat": False, "disable_video_relate_book": False,
+                "need_all_video_definition": True, "need_mp4_align": False,
+                "use_os_player": False, "use_server_dns": False,
+                "video_platform": 1024},
+                "mixed_video_id_map": {"1004": [str(vid)]}}
+    body2 = _gzip.compress(json.dumps(payload2, separators=(",", ":")).encode())
+    try:
+        url, sig = _ap_sign(
+            "https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/v1/",
+            values, body2)
+        headers = {"User-Agent": _HG_AP_UA,
+                   "Accept": "application/json; charset=utf-8",
+                   "Content-Encoding": "gzip"}
+        headers.update(sig)
+        resp = requests.post(url, headers=headers, data=body2, timeout=7,
+                             allow_redirects=False)
+        model = _hg_ap_parse(resp, vid, single=False)
+        if model:
+            _hg_diag("sign", "hit", api="apMulti", sign="v5-74532")
+            return model
+    except Exception:
+        pass
+    # 3) video_tab GET 空体MD5签名
+    tvals = _hg_ap_values(ident)
+    tvals.update({"video_id": str(vid), "video_id_type": "0",
+                  "device_level": "1", "need_all_video_definition": "1",
+                  "need_mp4_align": "0", "use_os_player": "0",
+                  "video_platform": "1024", "source": "0", "from_video_id": ""})
+    for host in ("api5-normal-sinfonlineb.fqnovel.com",):
+        try:
+            url, sig = _ap_sign(
+                "https://" + host + "/reading/bookapi/video_tab/multi_video_model/v1/",
+                tvals, b"")
+            sig.pop("x-ss-stub", None); sig.pop("Content-Type", None)
+            headers = {"User-Agent": _HG_AP_UA,
+                       "Accept": "application/json; charset=utf-8",
+                       "Accept-Language": "zh-CN,zh;q=0.9"}
+            headers.update(sig)
+            resp = requests.get(url, headers=headers, timeout=7,
+                                allow_redirects=False)
+            model = _hg_ap_parse(resp, vid, single=False)
+            if model:
+                _hg_diag("sign", "hit", api="apTab", sign="v5-74532", host=host)
+                return model
+        except Exception:
+            continue
+    raise HongguoPluginError("ap74532门空响应", code="HG_E_SIGN_REJECTED")
+
 
 def _hg_v5_good_path():
     try:
-        return os.path.join(_hg_diag_dir() or "/sdcard/Download", "hg_v5_good.json")
+        return os.path.join(_hg_diag_dir() or "/sdcard/Download", "hg_v5_good_ap.json")
     except Exception:
         return ""
 
@@ -4527,66 +4930,6 @@ def _hg_v5_save_good(ident):
             os.replace(tmp, path)
     except Exception:
         pass
-
-def _hg_v5_once(vid, ident):
-    import gzip as _gzip
-    values = _hg_v5_values(ident)
-    # 1) player/v1 gzip POST(现行首选门, 完整档案query)
-    payload = {"biz_param": {"detail_page_version": 0, "device_level": 1,
-               "disable_digg_stat": False, "disable_video_relate_book": False,
-               "need_all_video_definition": True, "need_mp4_align": False,
-               "use_os_player": False, "use_server_dns": False,
-               "video_platform": 1024},
-               "mixed_video_id_map": {"1004": [str(vid)]}, "dr_scene": "player"}
-    body = _gzip.compress(json.dumps(payload, separators=(",", ":")).encode())
-    try:
-        url, sig = _hg_pb_sign(
-            "https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/player/v1",
-            values, body)
-        headers = {"User-Agent": _HG_V5_MODEL_UA,
-                   "Accept": "application/json; charset=utf-8,application/x-protobuf",
-                   "Content-Encoding": "gzip",
-                   "Content-Type": "application/json; charset=utf-8"}
-        headers.update(sig)
-        resp = requests.post(url, headers=headers, data=body, timeout=7,
-                             allow_redirects=False)
-        if resp.status_code == 200 and (resp.content or b"").strip():
-            j = resp.json()
-            if isinstance(j, Mapping) and str(j.get("Code", j.get("code", 0))) == "0":
-                model = _hg_pb_model_of(j.get("data"), vid, single=False)
-                if model and model.get("video_list"):
-                    _hg_diag("sign", "hit", api="v5player", sign="v5")
-                    return model
-    except Exception:
-        pass
-    # 2) tab GET v5形态(74332档案 + 空体MD5签名, 无x-ss-stub)
-    tvals = _hg_v5_values(ident)
-    tvals.update({"video_id": str(vid), "video_id_type": "0",
-                  "device_level": "1", "need_all_video_definition": "1",
-                  "need_mp4_align": "0", "use_os_player": "0",
-                  "video_platform": "1024", "source": "0", "from_video_id": ""})
-    for host in ("api5-normal-sinfonlineb.fqnovel.com",
-                 "api5-normal-hl.fqnovel.com"):
-        try:
-            url, sig = _hg_pb_sign(
-                "https://" + host + "/reading/bookapi/video_tab/multi_video_model/v1/",
-                tvals, b"")
-            headers = {"User-Agent": _HG_V5_TAB_UA,
-                       "Accept": "application/json; charset=utf-8",
-                       "Accept-Language": "zh-CN,zh;q=0.9"}
-            headers.update(sig)
-            resp = requests.get(url, headers=headers, timeout=7,
-                                allow_redirects=False)
-            if resp.status_code == 200 and (resp.content or b"").strip():
-                j = resp.json()
-                if isinstance(j, Mapping) and str(j.get("Code", j.get("code", 0))) == "0":
-                    model = _hg_pb_model_of(j.get("data"), vid, single=False)
-                    if model and model.get("video_list"):
-                        _hg_diag("sign", "hit", api="v5tab", sign="v5", host=host)
-                        return model
-        except Exception:
-            continue
-    raise HongguoPluginError("v5门空响应", code="HG_E_SIGN_REJECTED")
 
 def _hg_v5_model(vid):
     good = _hg_v5_load_good()
@@ -4678,7 +5021,7 @@ def _video_model_rotating(video_id: str, config: Mapping[str, Any]) -> dict[str,
             except Exception as err:
                 last_err = err
                 tried.append("v5:%s" % _hg_err_code(err))
-                _hg_diag("sign", "miss", api="dolphinTab",
+                _hg_diag("sign", "miss", api="ap74532",
                          code=_hg_err_code(err), ms=_hg_ms(started))
             # ao版: 砍currentApp(74732档案对不上现行门, 从未命中, 白等5秒)
             try:
