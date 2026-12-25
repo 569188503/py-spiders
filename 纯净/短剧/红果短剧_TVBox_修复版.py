@@ -3959,7 +3959,7 @@ def _hg_pb_get_iv(iv, data):
 
 
 def _hg_pb_branch0(query, body, epoch):
-    body_md5 = hashlib.md5(body).digest() if body else bytes(16)
+    body_md5 = hashlib.md5(body).digest() if body is not None else bytes(16)  # ao: v5 tab空体吃MD5(空字节), 不是16零字节
     q = _HG_PROFILE_NS["_sm3"](query.encode("utf-8"))
     iv = _hg_pb_get_iv(_hg_pb_get_iv(_hg_pb_get_iv(0x20230928, q), body_md5),
                        struct.pack("<i", int(epoch)))
@@ -3970,7 +3970,7 @@ def _hg_pb_sign(base, values, body):
     """V5 播放签名：_rticket 抖动到 branch0，只发 khronos/helios/medusa。"""
     now_ms = int(time.time() * 1000)
     epoch = now_ms // 1000
-    body_text = body if body else None
+    body_text = body  # ao: b""与None签名不同, 原样传
     for offset in range(1024):
         params = dict(values)
         params["_rticket"] = str(now_ms + offset)
@@ -4460,6 +4460,164 @@ def _hg_dolphin_video_tab(vid):
 
 
 
+
+# ===== ao版 2026-12-25 v5现行门(上游hongguoTV 2026-11-23实测) =====
+# 此前链只有海豚明文身份+73932 tab: 明文身份信任低、约一半号永久坏,
+# 且设备档案/空体签名都与现行门对不上, 手机永远落360 fallback。
+# 现行门: ttEncrypt注册身份 + 74332/vivo/PGT-AN10完整档案,
+# player/v1 gzip POST先, tab GET(空体MD5签名)后; 好号持久复用,
+# 无好号时并行注册3个身份竞速(坏号约一半), 命中者存为好号。
+_HG_V5_PROFILE = [
+    ("device_platform","android"),("os","android"),("ssmix","a"),
+    ("channel","vivo_8662_64"),("aid","8662"),("app_name","novelread"),
+    ("version_code","74332"),("version_name","7.4.3.32"),
+    ("manifest_version_code","74332"),("update_version_code","74332"),
+    ("resolution","1920*1080"),("dpi","280"),("device_type","PGT-AN10"),
+    ("device_brand","HONOR"),("language","zh"),("os_api","31"),
+    ("os_version","12"),("ac","wifi"),("host_abi","arm64-v8a"),
+    ("dragon_device_type","phone"),("pv_player","74332"),
+    ("compliance_status","0"),("need_personal_recommend","1"),
+    ("player_so_load","1"),("is_android_pad_screen","0"),
+]
+_HG_V5_TAB_UA = ("com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; "
+                 "25053RT47C; Build/BP2A.250605.031.A3; "
+                 "Cronet/TTNetVersion:04657795 2026-01-23 "
+                 "QuicVersion:c67e9834 2025-09-08)")
+_HG_V5_MODEL_UA = ("com.phoenix.read/73932 (Linux; U; Android 12; "
+                   "zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)")
+
+def _hg_v5_values(ident):
+    v = dict(_HG_V5_PROFILE)
+    v["cdid"] = ident["cdid"]; v["iid"] = ident["iid"]
+    v["device_id"] = ident["device_id"]
+    # 档案顺序: cdid在ssmix后、iid/device_id在末尾(profile.json序)
+    ordered = {}
+    for k, val in _HG_V5_PROFILE:
+        ordered[k] = val
+        if k == "ssmix":
+            ordered["cdid"] = ident["cdid"]
+    ordered["iid"] = ident["iid"]; ordered["device_id"] = ident["device_id"]
+    return ordered
+
+def _hg_v5_good_path():
+    try:
+        return os.path.join(_hg_diag_dir() or "/sdcard/Download", "hg_v5_good.json")
+    except Exception:
+        return ""
+
+def _hg_v5_load_good():
+    try:
+        path = _hg_v5_good_path()
+        if path and os.path.isfile(path):
+            with open(path, encoding="utf-8") as fh:
+                d = json.load(fh)
+            if str(d.get("device_id") or "").isdigit() and str(d.get("iid") or "").isdigit() and d.get("cdid"):
+                return {"device_id": str(d["device_id"]), "iid": str(d["iid"]), "cdid": str(d["cdid"])}
+    except Exception:
+        pass
+    return None
+
+def _hg_v5_save_good(ident):
+    try:
+        path = _hg_v5_good_path()
+        if path:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(ident, fh)
+            os.replace(tmp, path)
+    except Exception:
+        pass
+
+def _hg_v5_once(vid, ident):
+    import gzip as _gzip
+    values = _hg_v5_values(ident)
+    # 1) player/v1 gzip POST(现行首选门, 完整档案query)
+    payload = {"biz_param": {"detail_page_version": 0, "device_level": 1,
+               "disable_digg_stat": False, "disable_video_relate_book": False,
+               "need_all_video_definition": True, "need_mp4_align": False,
+               "use_os_player": False, "use_server_dns": False,
+               "video_platform": 1024},
+               "mixed_video_id_map": {"1004": [str(vid)]}, "dr_scene": "player"}
+    body = _gzip.compress(json.dumps(payload, separators=(",", ":")).encode())
+    try:
+        url, sig = _hg_pb_sign(
+            "https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/player/v1",
+            values, body)
+        headers = {"User-Agent": _HG_V5_MODEL_UA,
+                   "Accept": "application/json; charset=utf-8,application/x-protobuf",
+                   "Content-Encoding": "gzip",
+                   "Content-Type": "application/json; charset=utf-8"}
+        headers.update(sig)
+        resp = requests.post(url, headers=headers, data=body, timeout=7,
+                             allow_redirects=False)
+        if resp.status_code == 200 and (resp.content or b"").strip():
+            j = resp.json()
+            if isinstance(j, Mapping) and str(j.get("Code", j.get("code", 0))) == "0":
+                model = _hg_pb_model_of(j.get("data"), vid, single=False)
+                if model and model.get("video_list"):
+                    _hg_diag("sign", "hit", api="v5player", sign="v5")
+                    return model
+    except Exception:
+        pass
+    # 2) tab GET v5形态(74332档案 + 空体MD5签名, 无x-ss-stub)
+    tvals = _hg_v5_values(ident)
+    tvals.update({"video_id": str(vid), "video_id_type": "0",
+                  "device_level": "1", "need_all_video_definition": "1",
+                  "need_mp4_align": "0", "use_os_player": "0",
+                  "video_platform": "1024", "source": "0", "from_video_id": ""})
+    for host in ("api5-normal-sinfonlineb.fqnovel.com",
+                 "api5-normal-hl.fqnovel.com"):
+        try:
+            url, sig = _hg_pb_sign(
+                "https://" + host + "/reading/bookapi/video_tab/multi_video_model/v1/",
+                tvals, b"")
+            headers = {"User-Agent": _HG_V5_TAB_UA,
+                       "Accept": "application/json; charset=utf-8",
+                       "Accept-Language": "zh-CN,zh;q=0.9"}
+            headers.update(sig)
+            resp = requests.get(url, headers=headers, timeout=7,
+                                allow_redirects=False)
+            if resp.status_code == 200 and (resp.content or b"").strip():
+                j = resp.json()
+                if isinstance(j, Mapping) and str(j.get("Code", j.get("code", 0))) == "0":
+                    model = _hg_pb_model_of(j.get("data"), vid, single=False)
+                    if model and model.get("video_list"):
+                        _hg_diag("sign", "hit", api="v5tab", sign="v5", host=host)
+                        return model
+        except Exception:
+            continue
+    raise HongguoPluginError("v5门空响应", code="HG_E_SIGN_REJECTED")
+
+def _hg_v5_model(vid):
+    good = _hg_v5_load_good()
+    if good:
+        try:
+            return _hg_v5_once(vid, good)
+        except Exception:
+            _hg_diag("device", "v5好号失效, 并行换号竞速")
+            try:
+                os.remove(_hg_v5_good_path())
+            except Exception:
+                pass
+    # 无好号: 并行注册3身份竞速, 先命中先得并存好号
+    def _reg_and_try(_):
+        ident = _hg_pb_register()
+        return ident, _hg_v5_once(vid, ident)
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=3)
+    try:
+        futs = [ex.submit(_reg_and_try, i) for i in range(3)]
+        for fut in concurrent.futures.as_completed(futs, timeout=25):
+            try:
+                ident, model = fut.result()
+                _hg_v5_save_good(ident)
+                _hg_diag("device", "v5好号已存", did=_hg_tail(ident["device_id"]))
+                return model
+            except Exception:
+                continue
+    finally:
+        ex.shutdown(wait=False)
+    raise HongguoPluginError("v5门三身份全空", code="HG_E_SIGN_REJECTED")
+
 def _hg_fallback_play_model(vid):
     """官网 fallback-play-info 直链（海豚兜底）：真 mp4，构造 plain model。"""
     resp = requests.post(
@@ -4510,26 +4668,19 @@ def _video_model_rotating(video_id: str, config: Mapping[str, Any]) -> dict[str,
     if time.time() >= _HG_PB_STATE.get("quiet_until", 0):
         _ex = concurrent.futures.ThreadPoolExecutor(max_workers=2)
         try:
-            _f_dol = _ex.submit(_hg_dolphin_video_tab, video_id)
+            _f_dol = _ex.submit(_hg_v5_model, video_id)  # ao: v5现行门优先
             _f_fb = _ex.submit(_hg_fallback_play_model, video_id)
             # am版: 高清优先。ak先成功先得导致fallback(360x640)永远抢先,
             # dolphin全档(1080/720/540/480/360)没机会。fallback并行备好,
             # 先等dolphin最多10秒, 命中用全档, 失败/超时才用fallback。
             try:
-                return _f_dol.result(timeout=10)
+                return _f_dol.result(timeout=28)  # ao: v5并行换号需时, fallback已并行备好
             except Exception as err:
                 last_err = err
-                tried.append("dolphinTab:%s" % _hg_err_code(err))
+                tried.append("v5:%s" % _hg_err_code(err))
                 _hg_diag("sign", "miss", api="dolphinTab",
                          code=_hg_err_code(err), ms=_hg_ms(started))
-            # an版: dolphin空再走74732 currentApp全档/单集720, 最后才360兜底
-            try:
-                return _hg_current_app_model(video_id)
-            except Exception as err:
-                last_err = err
-                tried.append("currentApp:%s" % _hg_err_code(err))
-                _hg_diag("sign", "miss", api="currentApp",
-                         code=_hg_err_code(err), ms=_hg_ms(started))
+            # ao版: 砍currentApp(74732档案对不上现行门, 从未命中, 白等5秒)
             try:
                 return _f_fb.result(timeout=15)
             except Exception as err:
