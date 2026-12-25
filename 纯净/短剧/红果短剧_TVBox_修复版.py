@@ -3843,6 +3843,7 @@ def _hg_pb_register():
     import uuid as _uuid
     now = int(time.time() * 1000)
     cdid = str(_uuid.uuid4())
+    openudid = os.urandom(8).hex()
     header = {
         # ap: 注册画像对齐上游VendorConstants+DeviceRegister(74332/xiaomi档案)
         "display_name": "红果免费短剧", "update_version_code": 74332,
@@ -3859,7 +3860,7 @@ def _hg_pb_register():
         "carrier": "CHINA MOBILE", "mcc_mnc": "46000",
         "rom": "eng.root.20231116.160340", "rom_version": "W528JS release-keys",
         "cdid": cdid, "sig_hash": "56a962410c494bbaf0b58dba20cae56f",
-        "openudid": os.urandom(8).hex(), "clientudid": str(_uuid.uuid4()),
+        "openudid": openudid, "clientudid": str(_uuid.uuid4()),
         "ipv6_list": [], "region": "CN", "tz_name": "Asia/Shanghai",
         "tz_offset": 28800, "sim_region": "cn", "sim_serial_number": [],
         "oaid_may_support": False, "req_id": str(_uuid.uuid4()),
@@ -3900,7 +3901,7 @@ def _hg_pb_register():
     if not (did.isdigit() and iid.isdigit() and str(code) == "0"):
         raise HongguoPluginError("匿名播放设备注册失败", code="HG_E_DEVICE")
     _hg_diag("device", "ttEncrypt-register", did=_hg_tail(did), iid=_hg_tail(iid))
-    return {"device_id": did, "iid": iid, "cdid": cdid}
+    return {"device_id": did, "iid": iid, "cdid": cdid, "openudid": openudid}
 
 
 def _hg_pb_identity_file():
@@ -4559,8 +4560,8 @@ def _ap_sum_md5(data):
 
 def _ap_hash_f13(query, body_md5, ts):
     iv_v = _ap_iv(query, body_md5, ts)
-    if iv_v & 15 != 12:
-        raise HongguoPluginError("ap签名分支不支持", code="HG_E_SIGN_REJECTED")
+    # aq: f13公式本身不依赖branch(上游向量ts不在branch12也能算),
+    # branch12由签名前_rticket抖动保证, 这里不再守卫。
     iv1 = 0x9d4a97c2
     count = _ap_u32(iv1 + ts)
     # Kotlin Int加法溢出: count按有符号再参与ror(count+1)/(count+2)
@@ -4746,8 +4747,10 @@ def _ap_medusa(url, body, ts, who):
         prefix[i] ^= _ap_le32(ts)[i & 3]
     return base64.b64encode(bytes(prefix) + bytes([nonce & 255, (nonce >> 8) & 255, 0, 1]) + encrypted).decode()
 
-def _ap_helios(ts):
-    random_ = _ap_rand32()
+def _ap_helios(ts, random_=None):
+    if random_ is None:
+        random_ = _ap_rand32()
+    random_ = _ap_u32(random_)
     ascii_ = hashlib.md5(_ap_le32(random_) + b"8662").hexdigest().encode()
     words = [struct.unpack("<q", ascii_[i*8:i*8+8])[0] for i in range(4)]
     mask = (1 << 64) - 1
@@ -4827,8 +4830,316 @@ def _hg_ap_parse(resp, vid, single):
         return model
     return None
 
+# ===== aq版 2026-12-25 PLAYER路由(openhongguo PR#25六签名模拟器布局) =====
+# ap仍360根因: ap走74532三头(khronos/helios/medusa field21=312真机布局),
+# 上游hongguoTV本地算法排第一的是PLAYER: POST api5-normal-sinfonlinea
+# /novel/player/video_model/v1/ 明文体{biz_param{need_all,video_id_type,
+# video_platform:3},video_id}, 73932 Vendor画像查询串(deviceKeys顺序+
+# ts/_rticket branch12), 六签名: gorgon(flags08/00,sdk040a0300)+helios
+# (license646637794)+medusa模拟器布局(field21=369,flags08/00,env
+# v04.10.03.04-bugfix,channel xiaomi_8662_64,device块!notset!占位,
+# counters694367)+argus551信封+ladon34轮(license1611921764)。
+# 服务端已拦截不完整真机布局medusa, 模拟器布局仍放行(PR#25注释)。
+_HG_AQ_UA = ("com.phoenix.read/73932 (Linux; U; Android 14; zh_CN; 23127PN0CC; "
+             "Build/UKQ1.230804.001; Cronet/TTNetVersion:8d40f833 2026-03-03 "
+             "QuicVersion:21ac1950 2025-11-18)")
+_HG_AQ_DEVICE = [
+    ("ac","wifi"),("channel","xiaomi_8662_64"),("aid","8662"),
+    ("app_name","novelread"),("version_code","73932"),
+    ("version_name","7.3.9.32"),("device_platform","android"),
+    ("os","android"),("ssmix","a"),("device_type","23127PN0CC"),
+    ("device_brand","Xiaomi"),("language","zh"),("os_api","34"),
+    ("os_version","14"),("manifest_version_code","73932"),
+    ("resolution","1200*2670"),("dpi","460"),
+    ("update_version_code","73932"),("host_abi","arm64-v8a"),
+    ("dragon_device_type","phone"),("pv_player","73932"),
+    ("compliance_status","0"),("need_personal_recommend","1"),
+    ("player_so_load","1"),("is_android_pad_screen","0"),
+]
+_HG_AQ_KEYS = ["iid","device_id","ac","channel","aid","app_name","cdid",
+    "version_code","version_name","device_platform","os","ssmix",
+    "device_type","device_brand","language","os_api","os_version",
+    "manifest_version_code","resolution","dpi","update_version_code",
+    "host_abi","dragon_device_type","pv_player","compliance_status",
+    "need_personal_recommend","player_so_load","is_android_pad_screen",
+    "openudid"]
+_HG_AQ_LAUNCHED = int(time.time() * 1000)
+_HG_AQ_SEED = struct.unpack("<Q", os.urandom(8))[0] & 0x7FFFFFFFFFFFFFFF
+_HG_AQ_PID = 3000 + _HG_AQ_SEED % 25000
+_HG_AQ_PPID = 500 + (_HG_AQ_SEED // 25000) % 700
+
+def _aq_f13(query_sm3, body_md5, ts):
+    folded = _ap_hash_f13(query_sm3, body_md5, ts)[:16]
+    h = 0x20220420
+    for i in range(8):
+        if i & 1 == 0:
+            h = _ap_u32(_ap_u32(h << 7) ^ folded[i] ^ (h >> 3) ^ h)
+        else:
+            h = _ap_u32(~_ap_u32(_ap_u32(h << 11) | folded[i]) ^ (h >> 5) ^ h)
+    tail = bytearray(_ap_le32(h))
+    tail[0] &= 0xDB
+    tail[3] ^= 1
+    return folded + bytes(tail)
+
+def _aq_gorgon(query, body, ts, random_):
+    qmd5 = hashlib.md5(query.encode()).digest()
+    bmd5 = hashlib.md5(body).digest() if body is not None else bytes(16)
+    data = bytearray(qmd5[:4] + bmd5[:4] + bytes(4) +
+                     _ap_le32(0x040A0300) + _ap_be32(ts))
+    flags = (8, 0)
+    key = bytes([0x4A, flags[0], 0x16, (random_ >> 8) & 255, 0x47, 0x6C,
+                 flags[1], random_ & 255])
+    s = list(range(256)); j = 0
+    for i in range(256):
+        j = (j + s[i] + key[i % len(key)]) & 255
+        s[i] = s[j]
+    out = bytearray(len(data)); i = 0; j = 0
+    for n in range(len(data)):
+        i = (i + 1) & 255
+        x = s[i]
+        j = (j + x) & 255
+        y = s[j]
+        s[i] = y
+        out[n] = data[n] ^ s[(y + y) & 255]
+    for i in range(len(out)):
+        v = out[i]
+        swapped = ((v >> 4) | (v << 4)) & 255
+        nxt = out[i + 1 if i + 1 < len(out) else 0]
+        rb = int("{:08b}".format(nxt ^ swapped)[::-1], 2)
+        out[i] = (~(rb ^ 20)) & 255
+    return (bytes.fromhex("8404") +
+            bytes([random_ & 255, (random_ >> 8) & 255, flags[0], flags[1]]) +
+            bytes(out)).hex()
+
+def _aq_proto_varint(tag, value):
+    return _ap_varint(tag << 3) + _ap_varint(value)
+
+def _aq_proto_bytes(tag, body):
+    # PlaybackSigning自带protoBytes不跳空字段(与SignPrimitives不同),
+    # 空version/install也要编码key+0, 黄金向量验过。
+    if isinstance(body, str):
+        body = body.encode()
+    return _ap_varint((tag << 3) | 2) + _ap_varint(len(body)) + body
+
+def _aq_argus(query, body, ts, nonce, aid, device_id, install_id, version_name):
+    body_md5 = hashlib.md5(body).digest() if body else bytes(16)
+    sm3 = _HG_PROFILE_NS["_sm3"]
+    counters = (_aq_proto_varint(1, 1) + _aq_proto_varint(2, 1) +
+                _aq_proto_varint(3, 1) + _aq_proto_varint(7, 0xC792ECCC))
+    device = (_aq_proto_bytes(1, "NX551J") + _aq_proto_varint(2, 8196) +
+              _aq_proto_varint(4, 0x80E0D800))
+    bean = (_aq_proto_varint(1, 1077940818) + _aq_proto_varint(2, 2) +
+            _aq_proto_varint(3, _ap_u32(nonce)) +
+            _aq_proto_bytes(4, aid) + _aq_proto_bytes(5, device_id) +
+            _aq_proto_bytes(6, "1611921764") +
+            _aq_proto_bytes(7, version_name) +
+            _aq_proto_bytes(8, "v04.04.05-ov-android") +
+            _aq_proto_varint(9, 134744640) + _aq_proto_bytes(10, bytes(8)) +
+            _aq_proto_varint(11, 0) +
+            _aq_proto_varint(12, _ap_u32(_ap_u32(ts) << 1)) +
+            _aq_proto_bytes(13, sm3(body_md5)[:6]) +
+            _aq_proto_bytes(14, sm3(query.encode() if query else bytes(16))[:6]) +
+            _aq_proto_bytes(15, counters) +
+            _aq_proto_bytes(16, install_id) +
+            _aq_proto_bytes(20, "none") + _aq_proto_varint(21, 738) +
+            _aq_proto_bytes(23, device) + _aq_proto_varint(25, 2))
+    # Simon 64/128
+    sign_key = bytes.fromhex(
+        "fc78e0a9657a0c748ce51559903ccf03510e51d3cff232d71343e88a321c5304")
+    keys = [struct.unpack("<Q", sign_key[i*8:i*8+8])[0] for i in range(4)]
+    z = 0x3DC94C3A046D678B; mask = (1 << 64) - 1
+    def ror64(x, n):
+        return ((x >> n) | (x << (64 - n))) & mask
+    def rol64(x, n):
+        return ((x << n) | (x >> (64 - n))) & mask
+    for i in range(4, 72):
+        x = ror64(keys[i-1], 3) ^ keys[i-3]
+        x ^= ror64(x, 1)
+        keys.append((~keys[i-4] & mask) ^ x ^ ((z >> ((i-4) % 62)) & 1) ^ 3)
+    def pkcs7(d):
+        pad = 16 - len(d) % 16
+        return d + bytes([pad]) * pad
+    plain = bytearray(pkcs7(bean))
+    for at in range(0, len(plain), 16):
+        a, b = struct.unpack("<QQ", plain[at:at+16])
+        for k in keys:
+            nxt = a ^ (rol64(b, 1) & rol64(b, 8)) ^ rol64(b, 2) ^ k
+            a, b = b, nxt & mask
+        plain[at:at+16] = struct.pack("<QQ", a & mask, b & mask)
+    argus_mask = bytes([0xF2, 0xF7, 0xFC, 0xFF] * 2)
+    frame = bytearray(argus_mask + bytes(plain) +
+                      bytes.fromhex("eafb2cfe8568519154"))
+    for i in range(len(argus_mask), len(frame)):
+        frame[i] ^= argus_mask[i % len(argus_mask)]
+    frame.reverse()
+    cipher = _hg_aes_cbc_encrypt(
+        bytes.fromhex("d31e3718288a1027baab59f146a09a9c"),
+        bytes.fromhex("ea180a0336ed352fcd24e4d50018ae54"),
+        pkcs7(bytes(frame) + b"ao"))
+    return base64.b64encode(bytes([0xF2, 0x81]) + cipher).decode()
+
+def _aq_ladon(ts, nonce, aid):
+    seed = _ap_le32(nonce)
+    key = hashlib.md5(seed + aid.encode()).hexdigest().encode()
+    mask = (1 << 64) - 1
+    def ror64(x, n):
+        return ((x >> n) | (x << (64 - n))) & mask
+    def rol64(x, n):
+        return ((x << n) | (x >> (64 - n))) & mask
+    a, b, c, d = struct.unpack("<QQQQ", key)
+    keys = []
+    for i in range(34):
+        keys.append(a)
+        nxt = ((ror64(b, 8) + a) & mask) ^ i
+        b, c, d = c, d, nxt
+        a = nxt ^ rol64(a, 3)
+    text = ("%d-1611921764-%s" % (_ap_u32(ts), aid)).encode()
+    pad = 16 - len(text) % 16
+    plain = bytearray(text + bytes([pad]) * pad)
+    for at in range(0, len(plain), 16):
+        left, right = struct.unpack("<QQ", plain[at:at+16])
+        for k in keys:
+            right = k ^ ((left + ror64(right, 8)) & mask)
+            left = right ^ rol64(left, 3)
+        plain[at:at+16] = struct.pack("<QQ", left & mask, right & mask)
+    return base64.b64encode(seed + bytes(plain)).decode()
+
+def _aq_medusa(query_sm3, f13, ts, device_id, entropy):
+    message_random, key_random, packed_random = entropy
+    counters = _ap_proto([_ap_f(1,694367,"sint"),_ap_f(2,694367,"sint"),
+                          _ap_f(3,694367,"sint"),_ap_f(5,694367,"sint")])
+    fields = [_ap_f(1,1,"sint"), _ap_f(3,"8662"), _ap_f(4,device_id)]
+    for tag in range(5, 41):
+        if tag in (5,6,11,12,13,15,22) or 30 <= tag <= 37:
+            fields.append(_ap_f(tag,"!notset!"))
+        elif tag in (7,8,9,10,14,23,24,25,27,29,38):
+            fields.append(_ap_f(tag,-999999,"sint"))
+        elif 16 <= tag <= 21:
+            fields.append(_ap_f(tag,-999999.0,"float"))
+        elif tag in (26,28,40):
+            fields.append(_ap_f(tag,_HG_AQ_LAUNCHED,"sint"))
+    device_block = _ap_proto(fields)
+    env = (_ap_proto([_ap_f(6,"v04.10.03.04-bugfix"),
+                      _ap_f(7,_HG_AQ_PID,"sint"),
+                      _ap_f(8,"xiaomi_8662_64"),
+                      _ap_f(12,device_block)]) +
+           _ap_varint((13 << 3) | 2) + b"\x00" +
+           _ap_proto([_ap_f(14,"!notset!"), _ap_f(15,_HG_AQ_PPID,"sint"),
+                      _ap_f(18,ts + 766353820,"sint"),
+                      _ap_f(19,ts + 16,"sint"),
+                      _ap_f(20,ts - 1072050540,"sint")]))
+    flags = bytes([8, 0, 0, 0, 0, 0, 0, 0])
+    message = _ap_proto([
+        _ap_f(1,_HG_AP_MAGIC), _ap_f(2,5,"sint"),
+        _ap_f(3,message_random,"sint"), _ap_f(4,"8662"),
+        _ap_f(5,device_id), _ap_f(6,_HG_AP_LICENSE),
+        _ap_f(8,"v04.10.03-ml-android"), _ap_f(9,0x040A0300,"sint"),
+        _ap_f(10,flags), _ap_f(12,ts,"sint"), _ap_f(13,f13),
+        _ap_f(14,query_sm3[:6]), _ap_f(15,counters),
+        _ap_f(17,ts,"sint"), _ap_f(20,"none"), _ap_f(21,369,"sint"),
+        _ap_f(23,env),
+        _ap_f(24,'{"cmr":16777216,"cmr2":16777216,"un_h":2398682137,"vpn":0,'
+                 '"sts":27,"kd":0,"fkd":1963693275,"pd":1442983616,'
+                 '"lp":"2|520830913092|521433182354|2078052786776|1081701896",'
+                 '"fl":"0|0|2523408538|2586339478|997724116|0|0|0|0|606600138",'
+                 '"dyn":"","do":0,"tk":true}'),
+    ])
+    key = _HG_AP_SIGNKEY
+    hash_ = _HG_PROFILE_NS["_sm3"](key + _ap_le32(key_random) + key)
+    high = (key_random >> 16) & 255
+    seed = _ap_le32(_ap_u32(~(((high << 11) | (key_random >> 24)) ^
+                              (high >> 5) ^ high)))
+    transformed = bytearray((flags + _ap_xmxor(message, hash_))[::-1])
+    for i in range(len(transformed)):
+        transformed[i] ^= seed[(~i) & 3]
+    check = 0x18000001 | ((query_sm3[0] & 63) << 14) | ((f13[0] & 63) << 8)
+    packed = (bytes([0xCA]) + _ap_le32(packed_random) + _ap_le32(check) +
+              bytes(transformed) +
+              bytes([(key_random >> 16) & 255, (key_random >> 24) & 255]))
+    encrypted = _ApAes(hashlib.md5(key[:16]).digest(), ts).encrypt(
+        packed, hashlib.md5(key[16:32]).digest())
+    prefix = bytearray(_ap_le32(5) + _HG_AP_MAGIC)
+    for i in range(len(prefix)):
+        prefix[i] ^= _ap_le32(ts)[i & 3]
+    return base64.b64encode(
+        bytes(prefix) + bytes([key_random & 255, (key_random >> 8) & 255, 0, 1]) +
+        encrypted).decode()
+
+def _aq_encode(value):
+    return (_ap_encode_part(value).replace("%21", "!")
+            .replace("%27", "'").replace("%28", "(").replace("%29", ")"))
+
+def _hg_player_once(vid, ident):
+    """PLAYER路由: 六签名模拟器布局, 明文体, a主机 video_model/v1/。"""
+    values = dict(_HG_AQ_DEVICE)
+    values.update({"iid": ident["iid"], "device_id": ident["device_id"],
+                   "cdid": ident["cdid"],
+                   "openudid": ident.get("openudid") or os.urandom(8).hex()})
+    body = ('{"biz_param":{"need_all_video_definition":true,'
+            '"video_id_type":0,"video_platform":3},"video_id":"%s"}'
+            % str(vid)).encode()
+    body_md5 = hashlib.md5(body).digest()
+    buf = os.urandom(16)
+    entropy = tuple(struct.unpack("<I", buf[i:i+4])[0] & 0x7FFFFFFF
+                    for i in (0, 4, 8))
+    gorgon_random = buf[12] | (buf[13] << 8)
+    helios_random = struct.unpack("<I", buf[12:16])[0]
+    now = int(time.time() * 1000)
+    for offset in range(256):
+        ticket = now + offset
+        ts = ticket // 1000
+        ordered = [(k, values[k]) for k in _HG_AQ_KEYS if values.get(k)]
+        ordered += [("ts", str(ts)), ("_rticket", str(ticket))]
+        query = "&".join("%s=%s" % (_aq_encode(k), _aq_encode(v))
+                         for k, v in ordered)
+        query_sm3 = _HG_PROFILE_NS["_sm3"](query.encode())
+        if _ap_iv(query_sm3, body_md5, ts) & 15 != 12:
+            continue
+        f13 = _aq_f13(query_sm3, body_md5, ts)
+        headers = {
+            "User-Agent": _HG_AQ_UA,
+            "Accept": "application/json; charset=utf-8,application/x-protobuf",
+            "x-xs-from-web": "0",
+            "x-ss-req-ticket": str(ticket),
+            "x-tt-request-tag": "t=0;n=0",
+            "sdk-version": "2",
+            "passport-sdk-version": "50561",
+            "x-vc-bdturing-sdk-version": "3.7.2.cn",
+            "x-khronos": str(ts),
+            "x-gorgon": _aq_gorgon(query, body, ts, gorgon_random),
+            "x-helios": _ap_helios(ts, helios_random),
+            "x-medusa": _aq_medusa(query_sm3, f13, ts,
+                                   ident["device_id"], entropy),
+            "x-tt-dt": "",
+            "x-argus": _aq_argus(query, body, ts, _ap_rand32(), "8662",
+                                 ident["device_id"], ident["iid"], "7.3.9.32"),
+            "x-ladon": _aq_ladon(ts, _ap_rand32(), "8662"),
+            "Content-Type": "application/json; charset=UTF-8",
+            "x-ss-stub": hashlib.md5(body).hexdigest().upper(),
+        }
+        url = ("https://api5-normal-sinfonlinea.fqnovel.com"
+               "/novel/player/video_model/v1/?" + query)
+        resp = requests.post(url, headers=headers, data=body, timeout=7,
+                             allow_redirects=False)
+        model = _hg_ap_parse(resp, vid, single=True)
+        if model and model.get("video_list"):
+            _hg_diag("sign", "hit", api="aqPlayer", sign="pr25-six")
+            return model
+        _hg_diag("sign", "miss", api="aqPlayer", sign="pr25-six",
+                 code="HG_E_SIGN_REJECTED", http=resp.status_code,
+                 n=len(resp.content or b""))
+        raise HongguoPluginError("aqPlayer空响应 HTTP %s" % resp.status_code,
+                                 code="HG_E_SIGN_REJECTED")
+    raise HongguoPluginError("aq签名分支生成失败", code="HG_E_SIGN_REJECTED")
+
+
 def _hg_v5_once(vid, ident):
     import gzip as _gzip
+    # aq: PLAYER六签名模拟器布局排第一(上游本地算法首选), 空了再走ap三路
+    try:
+        return _hg_player_once(vid, ident)
+    except Exception:
+        pass
     values = _hg_ap_values(ident)
     # 1) 官方现行 video_model/v1 扁平gzip体
     payload = {"video_id": str(vid), "video_id_type": 0, "device_level": 4,
@@ -4904,7 +5215,7 @@ def _hg_v5_once(vid, ident):
 
 def _hg_v5_good_path():
     try:
-        return os.path.join(_hg_diag_dir() or "/sdcard/Download", "hg_v5_good_ap.json")
+        return os.path.join(_hg_diag_dir() or "/sdcard/Download", "hg_player_good_aq.json")
     except Exception:
         return ""
 
@@ -4915,7 +5226,7 @@ def _hg_v5_load_good():
             with open(path, encoding="utf-8") as fh:
                 d = json.load(fh)
             if str(d.get("device_id") or "").isdigit() and str(d.get("iid") or "").isdigit() and d.get("cdid"):
-                return {"device_id": str(d["device_id"]), "iid": str(d["iid"]), "cdid": str(d["cdid"])}
+                return {"device_id": str(d["device_id"]), "iid": str(d["iid"]), "cdid": str(d["cdid"]), "openudid": str(d.get("openudid") or "")}
     except Exception:
         pass
     return None
@@ -5306,6 +5617,17 @@ def _stream_session(video_id: str, config: Mapping[str, Any], quality: str = "10
                     plain_session = None
                 if plain_session is not None:
                     return _take(plain_session, quality)
+                # aq: PLAYER高清模型拿到但CDN moov连不上时, 回官网360直链兜底,
+                # 不能比ap版更差(能播360变播不了)。只在失败路径多花一次请求。
+                try:
+                    fb = _hg_fallback_play_model(video_id)
+                    sess = _PlainSession(str(fb["_hg_fallback_plain"]),
+                                         int(fb.get("_hg_fallback_total") or 0))
+                    sess.head = fb.get("_hg_fallback_head") or b""
+                    _hg_diag("route", "高清CDN失败回360兜底", q=quality)
+                    return _take(sess, "360")
+                except Exception:
+                    pass
                 raise HongguoPluginError(reason)
             except Exception as err:
                 last_err = err
