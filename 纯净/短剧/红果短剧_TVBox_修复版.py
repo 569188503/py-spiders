@@ -4459,23 +4459,11 @@ def _hg_fallback_play_model(vid):
             url = ""
     if not url.startswith("http"):
         raise HongguoPluginError("fallback-play-info 无地址", code="HG_E_SIGN_REJECTED")
+    # al版: 不在playerContent关键路径下载512KB片头。手机CDN单连接约77KB/s时
+    # 光片头就要近7秒, 加上接口/TTFB播放器早超时转圈。总长交给本机流服务
+    # 首次请求时HEAD探(实测CDN支持HEAD), playerContent先快速返回。
     total = 0
     head = b""
-    try:
-        # ak版: 探活顺带预取片头512KB缓存, 播放器连本机服务立刻有数据,
-        # 省掉CDN每请求2.5-4s的TTFB首字节等待。
-        pr = requests.get(url, headers={"Range": "bytes=0-524287",
-                                        "User-Agent": MEDIA_UA}, timeout=12)
-        cr = pr.headers.get("Content-Range") or ""
-        if "/" in cr:
-            total = int(cr.rsplit("/", 1)[-1])
-        if pr.status_code == 206:
-            head = pr.content or b""
-        if not total:
-            total = int(pr.headers.get("Content-Length") or 0)
-    except Exception:
-        total = 0
-        head = b""
     _hg_diag("sign", "hit", api="fallbackPlay", sign="none", total=total,
              head=len(head))
     return {"_hg_fallback_plain": url, "_hg_fallback_total": total,
@@ -4872,7 +4860,7 @@ class _PlainSession:
             if end < len(head):
                 return
             start = len(head)
-        seg = 512 * 1024
+        seg = 1024 * 1024
         segments = []
         pos = start
         while pos <= end:
@@ -4882,21 +4870,37 @@ class _PlainSession:
         if len(segments) <= 1:
             yield from self._iter_range_single(start, end)
             return
-        batch_size = 8
+        batch_size = 4
         for b0 in range(0, len(segments), batch_size):
             batch = segments[b0:b0 + batch_size]
-            q = _queue.Queue()
+            q = _queue.Queue(maxsize=64)
+            cancel = threading.Event()
+            http = requests.Session()
+            try:
+                _ad = requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=4)
+                http.mount("https://", _ad)
+                http.mount("http://", _ad)
+            except Exception:
+                pass
+            def _put(item):
+                while not cancel.is_set():
+                    try:
+                        q.put(item, timeout=0.5)
+                        return True
+                    except _queue.Full:
+                        continue
+                return False
             def _worker(idx, s0, e0):
                 last_error = None
                 for attempt in range(3):
                     sent = 0
                     try:
-                        response = requests.get(
+                        response = http.get(
                             self.url,
                             headers={"Range": "bytes=%d-%d" % (s0, e0),
                                      "User-Agent": MEDIA_UA,
                                      "Referer": "https://novel.snssdk.com/"},
-                            timeout=30, stream=True)
+                            timeout=(10, 30), stream=True)
                         try:
                             if response.status_code not in (200, 206):
                                 raise HongguoPluginError(
@@ -4904,12 +4908,15 @@ class _PlainSession:
                             if response.status_code == 200 and s0 > 0:
                                 raise HongguoPluginError("直通上游忽略Range")
                             for piece in response.iter_content(64 * 1024):
+                                if cancel.is_set():
+                                    return
                                 if not piece:
                                     continue
                                 if sent + len(piece) > e0 - s0 + 1:
                                     piece = piece[:e0 - s0 + 1 - sent]
                                 if piece:
-                                    q.put((idx, piece))
+                                    if not _put((idx, piece)):
+                                        return
                                     sent += len(piece)
                                 if sent >= e0 - s0 + 1:
                                     break
@@ -4918,14 +4925,14 @@ class _PlainSession:
                         if sent < e0 - s0 + 1:
                             raise HongguoPluginError(
                                 "直通分片长度不足 %d/%d" % (sent, e0 - s0 + 1))
-                        q.put((idx, None))
+                        _put((idx, None))
                         return
                     except Exception as error:
                         last_error = error
                         if sent:
                             break
                         time.sleep(0.5 * (attempt + 1))
-                q.put((idx, last_error or HongguoPluginError("直通分片失败")))
+                _put((idx, last_error or HongguoPluginError("直通分片失败")))
             threads = []
             for idx, (s0, e0) in enumerate(batch):
                 t = threading.Thread(target=_worker, args=(idx, s0, e0), daemon=True)
@@ -4934,20 +4941,28 @@ class _PlainSession:
             pending = {}
             done = set()
             cur = 0
-            while cur < len(batch):
-                if cur in pending and pending[cur]:
-                    yield pending[cur].pop(0)
-                    continue
-                if cur in done:
-                    cur += 1
-                    continue
-                idx, item = q.get()
-                if item is None:
-                    done.add(idx)
-                elif isinstance(item, BaseException):
-                    raise item
-                else:
-                    pending.setdefault(idx, []).append(item)
+            try:
+                while cur < len(batch):
+                    if cur in pending and pending[cur]:
+                        yield pending[cur].pop(0)
+                        continue
+                    if cur in done:
+                        cur += 1
+                        continue
+                    idx, item = q.get()
+                    if item is None:
+                        done.add(idx)
+                    elif isinstance(item, BaseException):
+                        raise item
+                    else:
+                        pending.setdefault(idx, []).append(item)
+            finally:
+                # al版: 播放器探针/切集断开时立刻取消后台分片, 不再抢带宽
+                cancel.set()
+                try:
+                    http.close()
+                except Exception:
+                    pass
             for t in threads:
                 t.join(timeout=1)
 
@@ -5261,7 +5276,9 @@ class _StreamHandler(BaseHTTPRequestHandler):
                     except Exception:
                         time.sleep(0.6)
                         continue
-                    if session.total != expected_total:
+                    if not getattr(session, "total", 0):
+                        session.total = expected_total
+                    elif session.total != expected_total:
                         raise HongguoPluginError("重建会话后媒体长度不一致", code="HG_E_RANGE",
                                                  detail="%d -> %d" % (expected_total, session.total))
         except (BrokenPipeError, ConnectionResetError):
@@ -10848,10 +10865,10 @@ class Spider(_BaseSpider):
         if isinstance(session, _PlainSession):
             plain_url = session.url or ""
 
-        # ak版: 直通走本机流服务并行预取(见_PlainSession.iter_range)。
+        # al版: 直通走本机流服务并行预取(见_PlainSession.iter_range)。
         # aj直出单连接77KB/s约等于码率75KB/s, 播放器永远缓冲转圈。
-        # total未知时才直出(避416), 本机服务起不来也直出兜底。
-        if plain_url and getattr(session, "total", 0):
+        # total未知也走本机: handler首次请求HEAD探总长, 探不到302直链兜底。
+        if plain_url:
             _port_pl = _try_start_server(2.0)
             if _port_pl:
                 _query_pl = urlencode({"vid": vid, "q": q,
