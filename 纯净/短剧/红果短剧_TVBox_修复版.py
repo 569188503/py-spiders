@@ -3974,7 +3974,11 @@ def _hg_pb_sign(base, values, body):
     for offset in range(1024):
         params = dict(values)
         params["_rticket"] = str(now_ms + offset)
-        query = _hg_profile_canon(params)
+        # 海豚 encodeQueryV5: encodeURIComponent 后 !'()* 全转 %XX（resolution 的 * 是 %2A）
+        query = "&".join(
+            "%s=%s" % (k, quote(str(v), safe="-_.~").replace("!", "%21").replace("'", "%27")
+                       .replace("(", "%28").replace(")", "%29").replace("*", "%2A"))
+            for k, v in params.items())
         if not _hg_pb_branch0(query, body, epoch):
             continue
         url = base + "?" + query
@@ -4336,7 +4340,7 @@ def _hg_dolphin_identity():
         if os.path.isfile(path):
             with open(path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
-            if str(data.get("did") or "").isdigit() and str(data.get("iid") or "").isdigit():
+            if data.get("reg") and str(data.get("did") or "").isdigit() and str(data.get("iid") or "").isdigit():
                 ident = {"did": str(data["did"]), "iid": str(data["iid"]),
                          "cdid": str(data.get("cdid") or "")}
                 with _HG_DOLPHIN_LOCK:
@@ -4378,14 +4382,14 @@ def _hg_dolphin_identity():
         did = str(data.get("device_id_str") or data.get("device_id") or "")
         iid = str(data.get("install_id_str") or data.get("install_id") or "")
         if did.isdigit() and iid.isdigit() and did != "0" and iid != "0":
-            ident = {"did": did, "iid": iid, "cdid": cdid}
+            ident = {"did": did, "iid": iid, "cdid": cdid, "reg": 1}
     except Exception:
         ident = None
     if ident is None:
         def _rid():
             return str(random.randint(1, 9)) + "".join(
                 str(random.randint(0, 9)) for _ in range(17))
-        ident = {"did": _rid(), "iid": _rid(), "cdid": cdid}
+        ident = {"did": _rid(), "iid": _rid(), "cdid": cdid, "reg": 0}
     try:
         if path:
             with open(path, "w", encoding="utf-8") as fh:
@@ -4455,8 +4459,19 @@ def _hg_fallback_play_model(vid):
             url = ""
     if not url.startswith("http"):
         raise HongguoPluginError("fallback-play-info 无地址", code="HG_E_SIGN_REJECTED")
-    _hg_diag("sign", "hit", api="fallbackPlay", sign="none")
-    return {"_hg_fallback_plain": url,
+    total = 0
+    try:
+        pr = requests.get(url, headers={"Range": "bytes=0-0", "User-Agent": MEDIA_UA},
+                          timeout=8)
+        cr = pr.headers.get("Content-Range") or ""
+        if "/" in cr:
+            total = int(cr.rsplit("/", 1)[-1])
+        if not total:
+            total = int(pr.headers.get("Content-Length") or 0)
+    except Exception:
+        total = 0
+    _hg_diag("sign", "hit", api="fallbackPlay", sign="none", total=total)
+    return {"_hg_fallback_plain": url, "_hg_fallback_total": total,
             "video_list": [{"main_url": url, "backup_url": url,
                             "definition": "720p", "gear_des_key": "1:normal"}]}
 
@@ -4476,29 +4491,43 @@ def _video_model_rotating(video_id: str, config: Mapping[str, Any]) -> dict[str,
     deadline = started + _VIDEO_MODEL_BUDGET
     # ai 版照海豚：dolphin video_tab 首选 -> preload 四主机 -> 官网 fallback 直链。
     # 不再连打 currentApp/ttidentity/旧组合（判空延长主因）。
+    # aj版: dolphin 与 fallback 并行竞速。旧串行 dolphin空(3s)+preload四主机(6s)
+    # +fallback(3s)=12s+, 播放器超时转圈。dolphin命中用高清CENC, 空了fallback
+    # 已在手直接播, preload只在两者都失败时兜底。
     if time.time() >= _HG_PB_STATE.get("quiet_until", 0):
+        _ex = concurrent.futures.ThreadPoolExecutor(max_workers=2)
         try:
-            return _hg_dolphin_video_tab(video_id)
-        except Exception as err:
-            last_err = err
-            tried.append("dolphinTab:%s" % _hg_err_code(err))
-            _hg_diag("sign", "miss", api="dolphinTab", sign="v5",
-                     code=_hg_err_code(err), ms=_hg_ms(started))
+            _f_dol = _ex.submit(_hg_dolphin_video_tab, video_id)
+            _f_fb = _ex.submit(_hg_fallback_play_model, video_id)
+            try:
+                return _f_dol.result(timeout=20)
+            except Exception as err:
+                last_err = err
+                tried.append("dolphinTab:%s" % _hg_err_code(err))
+                _hg_diag("sign", "miss", api="dolphinTab", sign="v5",
+                         code=_hg_err_code(err), ms=_hg_ms(started))
+            try:
+                return _f_fb.result(timeout=20)
+            except Exception as err:
+                last_err = err
+                tried.append("fallbackPlay:%s" % _hg_err_code(err))
+                _hg_diag("sign", "miss", api="fallbackPlay", sign="none",
+                         code=_hg_err_code(err), ms=_hg_ms(started))
+        finally:
+            _ex.shutdown(wait=False)
     else:
         tried.append("cooldown:%ds" % int(_HG_PB_STATE["quiet_until"] - time.time()))
+        try:
+            return _hg_fallback_play_model(video_id)
+        except Exception as err:
+            last_err = err
+            tried.append("fallbackPlay:%s" % _hg_err_code(err))
     try:
         return _hg_preload_model(video_id)
     except Exception as err:
         last_err = err
         tried.append("preload:%s" % _hg_err_code(err))
         _hg_diag("sign", "miss", api="preload", sign="none",
-                 code=_hg_err_code(err), ms=_hg_ms(started))
-    try:
-        return _hg_fallback_play_model(video_id)
-    except Exception as err:
-        last_err = err
-        tried.append("fallbackPlay:%s" % _hg_err_code(err))
-        _hg_diag("sign", "miss", api="fallbackPlay", sign="none",
                  code=_hg_err_code(err), ms=_hg_ms(started))
     _HG_PB_STATE["quiet_until"] = time.time() + 90
     _HG_PB_STATE["last_tried"] = ",".join(tried)
@@ -4631,7 +4660,8 @@ def _stream_session(video_id: str, config: Mapping[str, Any], quality: str = "10
                 if isinstance(model, Mapping) and model.get("_hg_fallback_plain"):
                     # 官网 fallback 直链免 moov 校验直接交播放器（海豚同款）；
                     # 沙箱/手机探活 CDN 失败不等于播放器连不上。
-                    sess = _PlainSession(str(model["_hg_fallback_plain"]), 0)
+                    sess = _PlainSession(str(model["_hg_fallback_plain"]),
+                                         int(model.get("_hg_fallback_total") or 0))
                     sess.quality = quality
                     with _STREAM_LOCK:
                         _STREAM_STATE["sessions"][cache_key] = sess
@@ -5062,6 +5092,21 @@ class _StreamHandler(BaseHTTPRequestHandler):
             except OSError:
                 pass
             return
+        if not getattr(session, "total", 0):
+            _pu = getattr(session, "url", "") or ""
+            if _pu:
+                try:
+                    session.total = _probe_content_length(
+                        _pu, {"User-Agent": MEDIA_UA}, timeout=8)
+                except Exception:
+                    session.total = 0
+            if not getattr(session, "total", 0) and _pu:
+                self.send_response(302)
+                self.send_header("Location", _pu)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                self.close_connection = True
+                return
         raw_range = self.headers.get("Range") or ""
         requested = _parse_range(raw_range, session.total)
         if requested is _RANGE_UNSATISFIABLE:
@@ -10710,7 +10755,21 @@ class Spider(_BaseSpider):
         if isinstance(session, _PlainSession):
             plain_url = session.url or ""
 
-        port = _try_start_server(1.5 if plain_url else 3.0)
+        # aj版: 直通直链直接交播放器。旧版走本机代理, fallback total=0 时
+        # Range 回 416 bytes */0, 手机转圈0KB。弹幕仍挂本机服务。
+        if plain_url:
+            result = {"parse": 0, "jx": 0, "playUrl": "", "url": plain_url,
+                      "header": {"User-Agent": MEDIA_UA}}
+            _port_dm = _try_start_server(1.0)
+            if _port_dm:
+                try:
+                    result.update(self._danmaku_payload(_port_dm, vid))
+                except Exception:
+                    pass
+            _hg_diag("route", "上游直链直出", host=urlparse(plain_url).netloc, q=q,
+                     total=getattr(session, "total", 0))
+            return result
+        port = _try_start_server(3.0)
         if not port:
             _hg_diag("route", "本机流服务不可用", plain=int(bool(plain_url)))
         # 修复：会话没建起来时别再把本机流地址交给播放器。
