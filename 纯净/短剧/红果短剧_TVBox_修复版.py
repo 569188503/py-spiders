@@ -4460,18 +4460,26 @@ def _hg_fallback_play_model(vid):
     if not url.startswith("http"):
         raise HongguoPluginError("fallback-play-info 无地址", code="HG_E_SIGN_REJECTED")
     total = 0
+    head = b""
     try:
-        pr = requests.get(url, headers={"Range": "bytes=0-0", "User-Agent": MEDIA_UA},
-                          timeout=8)
+        # ak版: 探活顺带预取片头512KB缓存, 播放器连本机服务立刻有数据,
+        # 省掉CDN每请求2.5-4s的TTFB首字节等待。
+        pr = requests.get(url, headers={"Range": "bytes=0-524287",
+                                        "User-Agent": MEDIA_UA}, timeout=12)
         cr = pr.headers.get("Content-Range") or ""
         if "/" in cr:
             total = int(cr.rsplit("/", 1)[-1])
+        if pr.status_code == 206:
+            head = pr.content or b""
         if not total:
             total = int(pr.headers.get("Content-Length") or 0)
     except Exception:
         total = 0
-    _hg_diag("sign", "hit", api="fallbackPlay", sign="none", total=total)
+        head = b""
+    _hg_diag("sign", "hit", api="fallbackPlay", sign="none", total=total,
+             head=len(head))
     return {"_hg_fallback_plain": url, "_hg_fallback_total": total,
+            "_hg_fallback_head": head,
             "video_list": [{"main_url": url, "backup_url": url,
                             "definition": "720p", "gear_des_key": "1:normal"}]}
 
@@ -4499,20 +4507,17 @@ def _video_model_rotating(video_id: str, config: Mapping[str, Any]) -> dict[str,
         try:
             _f_dol = _ex.submit(_hg_dolphin_video_tab, video_id)
             _f_fb = _ex.submit(_hg_fallback_play_model, video_id)
-            try:
-                return _f_dol.result(timeout=20)
-            except Exception as err:
-                last_err = err
-                tried.append("dolphinTab:%s" % _hg_err_code(err))
-                _hg_diag("sign", "miss", api="dolphinTab", sign="v5",
-                         code=_hg_err_code(err), ms=_hg_ms(started))
-            try:
-                return _f_fb.result(timeout=20)
-            except Exception as err:
-                last_err = err
-                tried.append("fallbackPlay:%s" % _hg_err_code(err))
-                _hg_diag("sign", "miss", api="fallbackPlay", sign="none",
-                         code=_hg_err_code(err), ms=_hg_ms(started))
+            # ak版: 先成功先得, 不再等dolphin空完才用已到手的fallback
+            _names = {_f_dol: "dolphinTab", _f_fb: "fallbackPlay"}
+            for _fut in concurrent.futures.as_completed(
+                    [_f_dol, _f_fb], timeout=25):
+                try:
+                    return _fut.result()
+                except Exception as err:
+                    last_err = err
+                    tried.append("%s:%s" % (_names[_fut], _hg_err_code(err)))
+                    _hg_diag("sign", "miss", api=_names[_fut],
+                             code=_hg_err_code(err), ms=_hg_ms(started))
         finally:
             _ex.shutdown(wait=False)
     else:
@@ -4662,6 +4667,7 @@ def _stream_session(video_id: str, config: Mapping[str, Any], quality: str = "10
                     # 沙箱/手机探活 CDN 失败不等于播放器连不上。
                     sess = _PlainSession(str(model["_hg_fallback_plain"]),
                                          int(model.get("_hg_fallback_total") or 0))
+                    sess.head = model.get("_hg_fallback_head") or b""
                     sess.quality = quality
                     with _STREAM_LOCK:
                         _STREAM_STATE["sessions"][cache_key] = sess
@@ -4849,31 +4855,118 @@ class _PlainSession:
         self.url = url
         self.total = int(total)
         self.created = time.time()
+        self.head = b""
 
     def expired(self) -> bool:
         return time.time() - self.created > _STREAM_TTL_SECONDS
 
     def iter_range(self, start: int, end: int, chunk: int = 512 * 1024):
+        # ak版: 并行分片流式预取。fallback CDN 单请求 TTFB 2.5-4s、单连接
+        # 约等于片子码率(实测77KB/s vs 码率75KB/s)播放器永远缓冲。
+        # 4线程各拉512KB段、段内64KB流式入队, 按序吐给播放器, 聚合带宽
+        # 实测单连接236KB/s -> 并行359KB/s(沙箱), 首块不等整段下载完。
+        import queue as _queue
+        head = getattr(self, "head", b"") or b""
+        if head and start < len(head):
+            yield head[start:min(end + 1, len(head))]
+            if end < len(head):
+                return
+            start = len(head)
+        seg = 512 * 1024
+        segments = []
+        pos = start
+        while pos <= end:
+            stop = min(end, pos + seg - 1)
+            segments.append((pos, stop))
+            pos = stop + 1
+        if len(segments) <= 1:
+            yield from self._iter_range_single(start, end)
+            return
+        batch_size = 8
+        for b0 in range(0, len(segments), batch_size):
+            batch = segments[b0:b0 + batch_size]
+            q = _queue.Queue()
+            def _worker(idx, s0, e0):
+                last_error = None
+                for attempt in range(3):
+                    sent = 0
+                    try:
+                        response = requests.get(
+                            self.url,
+                            headers={"Range": "bytes=%d-%d" % (s0, e0),
+                                     "User-Agent": MEDIA_UA,
+                                     "Referer": "https://novel.snssdk.com/"},
+                            timeout=30, stream=True)
+                        try:
+                            if response.status_code not in (200, 206):
+                                raise HongguoPluginError(
+                                    "直通上游返回 %s" % response.status_code)
+                            if response.status_code == 200 and s0 > 0:
+                                raise HongguoPluginError("直通上游忽略Range")
+                            for piece in response.iter_content(64 * 1024):
+                                if not piece:
+                                    continue
+                                if sent + len(piece) > e0 - s0 + 1:
+                                    piece = piece[:e0 - s0 + 1 - sent]
+                                if piece:
+                                    q.put((idx, piece))
+                                    sent += len(piece)
+                                if sent >= e0 - s0 + 1:
+                                    break
+                        finally:
+                            response.close()
+                        if sent < e0 - s0 + 1:
+                            raise HongguoPluginError(
+                                "直通分片长度不足 %d/%d" % (sent, e0 - s0 + 1))
+                        q.put((idx, None))
+                        return
+                    except Exception as error:
+                        last_error = error
+                        if sent:
+                            break
+                        time.sleep(0.5 * (attempt + 1))
+                q.put((idx, last_error or HongguoPluginError("直通分片失败")))
+            threads = []
+            for idx, (s0, e0) in enumerate(batch):
+                t = threading.Thread(target=_worker, args=(idx, s0, e0), daemon=True)
+                t.start()
+                threads.append(t)
+            pending = {}
+            done = set()
+            cur = 0
+            while cur < len(batch):
+                if cur in pending and pending[cur]:
+                    yield pending[cur].pop(0)
+                    continue
+                if cur in done:
+                    cur += 1
+                    continue
+                idx, item = q.get()
+                if item is None:
+                    done.add(idx)
+                elif isinstance(item, BaseException):
+                    raise item
+                else:
+                    pending.setdefault(idx, []).append(item)
+            for t in threads:
+                t.join(timeout=1)
+
+    def _iter_range_single(self, start: int, end: int, chunk: int = 512 * 1024):
         position = start
         while position <= end:
             stop = min(end, position + chunk - 1)
             last_error = None
             block = None
-            # 轻量重试: 网络抖动就地消化, 避免升级到昂贵的整会话重建
             for attempt in range(3):
                 if attempt:
                     time.sleep(0.5 * attempt)
                 try:
                     response = requests.get(
                         self.url,
-                        headers={
-                            "Range": "bytes=%d-%d" % (position, stop),
-                            "User-Agent": MEDIA_UA,
-                            "Referer": "https://novel.snssdk.com/",
-                        },
-                        timeout=30,
-                        stream=True,
-                    )
+                        headers={"Range": "bytes=%d-%d" % (position, stop),
+                                 "User-Agent": MEDIA_UA,
+                                 "Referer": "https://novel.snssdk.com/"},
+                        timeout=30, stream=True)
                 except requests.RequestException as error:
                     last_error = error
                     continue
@@ -10755,8 +10848,25 @@ class Spider(_BaseSpider):
         if isinstance(session, _PlainSession):
             plain_url = session.url or ""
 
-        # aj版: 直通直链直接交播放器。旧版走本机代理, fallback total=0 时
-        # Range 回 416 bytes */0, 手机转圈0KB。弹幕仍挂本机服务。
+        # ak版: 直通走本机流服务并行预取(见_PlainSession.iter_range)。
+        # aj直出单连接77KB/s约等于码率75KB/s, 播放器永远缓冲转圈。
+        # total未知时才直出(避416), 本机服务起不来也直出兜底。
+        if plain_url and getattr(session, "total", 0):
+            _port_pl = _try_start_server(2.0)
+            if _port_pl:
+                _query_pl = urlencode({"vid": vid, "q": q,
+                                       "did": self.device_id or "",
+                                       "iid": self.install_id or ""})
+                result = {"parse": 0, "jx": 0, "playUrl": "",
+                          "url": "http://127.0.0.1:%d/hg.mp4?%s" % (_port_pl, _query_pl),
+                          "header": {"User-Agent": UA}}
+                try:
+                    result.update(self._danmaku_payload(_port_pl, vid))
+                except Exception:
+                    pass
+                _hg_diag("route", "本机并行预取", host=urlparse(plain_url).netloc,
+                         q=q, total=getattr(session, "total", 0))
+                return result
         if plain_url:
             result = {"parse": 0, "jx": 0, "playUrl": "", "url": plain_url,
                       "header": {"User-Agent": MEDIA_UA}}
