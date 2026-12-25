@@ -100,10 +100,10 @@
       "filterable": 1
     },
     {
-      "key": "51chigua",
-      "name": "[吃瓜] 51吃瓜",
+      "key": "51chigua20261225c",
+      "name": "[吃瓜] 51吃瓜网",
       "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/51吃瓜.py?v=20261223c",
+      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/51吃瓜.py?v=20261225c",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 1
