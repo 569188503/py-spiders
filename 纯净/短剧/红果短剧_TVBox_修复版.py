@@ -3485,7 +3485,7 @@ def _hg_profile_device():
     persisted = None
     try:
         path = os.path.join(_hg_diag_dir() or "/sdcard/Download", "hg_device_profile.json")
-        if os.path.isfile(path):
+        if os.path.isfile(path) and not force_new:
             with open(path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
             did = _text(data.get("device_id"))
@@ -4329,15 +4329,15 @@ _HG_DOLPHIN_LOCK = threading.Lock()
 _HG_DOLPHIN_IDENTITY = None
 
 
-def _hg_dolphin_identity():
+def _hg_dolphin_identity(force_new=False):
     global _HG_DOLPHIN_IDENTITY
     with _HG_DOLPHIN_LOCK:
-        if _HG_DOLPHIN_IDENTITY:
+        if _HG_DOLPHIN_IDENTITY and not force_new:
             return dict(_HG_DOLPHIN_IDENTITY)
     path = ""
     try:
         path = os.path.join(_hg_diag_dir() or "/sdcard/Download", "hg_dev_dolphin.json")
-        if os.path.isfile(path):
+        if os.path.isfile(path) and not force_new:
             with open(path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
             if data.get("reg") and str(data.get("did") or "").isdigit() and str(data.get("iid") or "").isdigit():
@@ -4402,8 +4402,7 @@ def _hg_dolphin_identity():
     return dict(ident)
 
 
-def _hg_dolphin_video_tab(vid):
-    dev = _hg_dolphin_identity()
+def _hg_dolphin_video_tab_once(vid, dev):
     values = dict(_HG_PROFILE_QUERY_BASE)
     values.update({"iid": dev["iid"], "cdid": dev["cdid"], "device_id": dev["did"],
                    "video_id": str(vid), "video_id_type": "0", "device_level": "1",
@@ -4439,8 +4438,26 @@ def _hg_dolphin_video_tab(vid):
                                       code="HG_E_SIGN_REJECTED")
         _hg_diag("sign", "miss", api="dolphinTab", sign="v5",
                  host=urlparse(host).netloc, code="HG_E_SIGN_REJECTED")
+        break  # an版: 空响应是身份/IP级判空, 换主机无意义, 省时间给currentApp
     raise last_err or HongguoPluginError("dolphin video_tab 空响应",
                                          code="HG_E_SIGN_REJECTED")
+
+
+_HG_DOLPHIN_ROTATE_AT = [0.0]
+
+
+def _hg_dolphin_video_tab(vid):
+    # an版: 身份被判空时换新注册身份重试一次(10分钟节流)。手机旧身份可能
+    # 已被此前多通道连打烧掉, 长期持久化反而永久360。
+    try:
+        return _hg_dolphin_video_tab_once(vid, _hg_dolphin_identity())
+    except Exception:
+        if time.time() - _HG_DOLPHIN_ROTATE_AT[0] < 600:
+            raise
+        _HG_DOLPHIN_ROTATE_AT[0] = time.time()
+        _hg_diag("device", "dolphin身份判空换新重试")
+        return _hg_dolphin_video_tab_once(vid, _hg_dolphin_identity(force_new=True))
+
 
 
 def _hg_fallback_play_model(vid):
@@ -4504,6 +4521,14 @@ def _video_model_rotating(video_id: str, config: Mapping[str, Any]) -> dict[str,
                 last_err = err
                 tried.append("dolphinTab:%s" % _hg_err_code(err))
                 _hg_diag("sign", "miss", api="dolphinTab",
+                         code=_hg_err_code(err), ms=_hg_ms(started))
+            # an版: dolphin空再走74732 currentApp全档/单集720, 最后才360兜底
+            try:
+                return _hg_current_app_model(video_id)
+            except Exception as err:
+                last_err = err
+                tried.append("currentApp:%s" % _hg_err_code(err))
+                _hg_diag("sign", "miss", api="currentApp",
                          code=_hg_err_code(err), ms=_hg_ms(started))
             try:
                 return _f_fb.result(timeout=15)
