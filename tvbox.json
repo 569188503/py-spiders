@@ -40,7 +40,7 @@
       "key": "s06",
       "name": "[短剧] 黄果短剧",
       "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/黄果短剧.py?v=20261223c",
+      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/黄果短剧.py?v=20261226a",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 1
@@ -175,7 +175,7 @@
       "key": "missav",
       "name": "[AV] MissAV",
       "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/MissAV.py?v=20261223c",
+      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/MissAV.py?v=20261225a",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 1

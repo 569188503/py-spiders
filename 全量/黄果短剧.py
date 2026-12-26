@@ -533,6 +533,8 @@ class Spider(BaseSpider):
             else:
                 j = self._api_get("/api/posts?page=%d" % page)
             data = j.get("data", {}) if isinstance(j, dict) else {}
+            if not isinstance(data, dict):
+                data = {}
             result["list"] = self._api_post_items(data.get("items", []))
             return self._finish_category(result, page)
 
@@ -540,11 +542,15 @@ class Spider(BaseSpider):
         if cid == "recommend":
             j = self._api_get("/api/home/recommends?page=%d" % page)
             data = j.get("data", {}) if isinstance(j, dict) else {}
+            if not isinstance(data, dict):
+                data = {}
             result["list"] = self._api_video_items(data.get("items", []))
             return self._finish_category(result, page)
         if cid == "newest":
             j = self._api_get("/api/home/latest?page=%d" % page)
             data = j.get("data", {}) if isinstance(j, dict) else {}
+            if not isinstance(data, dict):
+                data = {}
             result["list"] = self._api_video_items(data.get("items", []))
             return self._finish_category(result, page)
 
@@ -598,6 +604,8 @@ class Spider(BaseSpider):
             pid = vod_id.replace("post_", "")
             j = self._api_get("/api/posts/%s" % pid)
             data = j.get("data", {}) if isinstance(j, dict) else {}
+            if not isinstance(data, dict):
+                data = {}
             title = data.get("title", "") or ("帖子 %s" % pid)
             cover = data.get("cover", "") or ""
             desc = data.get("desc", "") or ""
@@ -625,6 +633,8 @@ class Spider(BaseSpider):
             vid = vod_id.replace("video_", "")
             j = self._api_get("/api/videos/%s" % vid)
             data = j.get("data", {}) if isinstance(j, dict) else {}
+            if not isinstance(data, dict):
+                data = {}
             title = data.get("title", "") or ("影片 %s" % vid)
             cover = data.get("cover", "") or ""
             desc = data.get("description", "") or ""
@@ -668,6 +678,8 @@ class Spider(BaseSpider):
             url = "%s/api/videos/%s/playback" % (base, vid)
         j = self._http_post_json(url, {})
         data = j.get("data", {}) if isinstance(j, dict) else {}
+        if not isinstance(data, dict):
+            data = {}
         if data.get("status") == 1:
             data = data.get("data", {}) if isinstance(data, dict) else {}
         # 上面 status 在顶层；兼容两种包法
@@ -685,6 +697,8 @@ class Spider(BaseSpider):
         url = self.site_url.rstrip("/") + "/api/posts/%s/playback" % pid
         j = self._http_post_json(url, {})
         data = j.get("data", {}) if isinstance(j, dict) else {}
+        if not isinstance(data, dict):
+            data = {}
         cdn = data.get("cdn", {}) if isinstance(data, dict) else {}
         if cdn.get("authValue"):
             self._cdn_auth = cdn.get("authValue")
@@ -761,6 +775,8 @@ class Spider(BaseSpider):
         page = int(pg) if pg else 1
         j = self._api_get("/api/search?q=%s&page=%d" % (quote(key), page))
         data = j.get("data", {}) if isinstance(j, dict) else {}
+        if not isinstance(data, dict):
+            data = {}
         items = data.get("items", []) if isinstance(data, dict) else []
         return {"list": self._api_video_items(items)}
 

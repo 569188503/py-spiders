@@ -862,13 +862,7 @@ class Spider(BaseSpider):
             base + "/dm539/cn/new"
         )
         if not text:
-            return {
-                "list": [],
-                "page": 1,
-                "pagecount": 1,
-                "limit": PAGE_SIZE,
-                "total": 0,
-            }
+            return self._page_form([], 1)
         cards = self._parse_cards(text, res_base)
         return self._page_form(cards, 1)
 
