@@ -3622,43 +3622,67 @@ def _hg_profile_get(path, extra, devices, timeout=12):
     return resp.json()
 
 
+_HG_PLAN_CACHE = {}
+_HG_UPCOMING = {}
+
+
 def _hg_official_season_rows(sid, devices):
-    """官方取季（hongguo.js seriesSeasons 同款）：plan/v 起头 + cell/change/v 翻页，
-    返回 [{no, sid, title, cnt, subscribe}]，按季号升序。官方没给分季时返回 []。"""
+    """官方全季 plan（2026-12-27 整合红果关联全季 v3 的 plan 思路）：
+    plan/v scene=10 递归扫 series_id+season_index 一次拿全季（含未上线季），
+    cell/change/v 翻页补齐；from 先 single_col_same_ip_series（含当前季），
+    空了再 series_short_play_info。结果缓存 24h，未上线季记 _HG_UPCOMING 供详情提示。"""
     sid = str(sid)
     if not re.match(r"^[1-9][0-9]{9,29}$", sid):
         return []
-    resp = _hg_profile_get("/reading/bookapi/plan/v",
-                           {"scene": 10, "from": "single_col_same_ip_series",
-                            "book_id": sid, "filter_ids": sid}, devices)
-    if str(resp.get("code")) != "0":
-        return []
-    cell = None
-    for value in (resp.get("data") or []):
-        if not isinstance(value, Mapping):
-            continue
-        rows0 = value.get("video_data")
-        if isinstance(rows0, list) and any(
-                isinstance(x, Mapping) and _int(x.get("season_index")) > 0 for x in rows0):
-            cell = value
-            break
-    if not cell:
-        return []
+    hit = _HG_PLAN_CACHE.get(sid)
+    if hit and time.time() - hit[0] < 24 * 3600 and hit[1]:
+        return [dict(r) for r in hit[1]]
     rows = {}
+
+    def _scan(obj, depth=0):
+        if depth > 14 or not isinstance(obj, (Mapping, list)):
+            return
+        if isinstance(obj, Mapping):
+            vid = str(obj.get("series_id_str") or obj.get("series_id") or "")
+            season = _int(obj.get("season_index"))
+            title = str(obj.get("title") or "").strip()
+            if re.match(r"^[1-9][0-9]{9,29}$", vid) and season and season <= 200 and title:
+                sub = obj.get("subscribe_item")
+                note = ""
+                if isinstance(sub, Mapping):
+                    notes = [str(x.get("content") or "") for x in (sub.get("sub_title_list") or [])
+                             if isinstance(x, Mapping) and x.get("content")]
+                    note = " ".join(notes[:2])
+                rows[vid] = {"no": season, "sid": vid, "title": title,
+                             "cnt": _int(obj.get("episode_cnt")),
+                             "subscribe": bool(sub), "note": note}
+            for v in obj.values():
+                _scan(v, depth + 1)
+        else:
+            for v in obj:
+                _scan(v, depth + 1)
+
+    cell = None
+    for frm in ("single_col_same_ip_series", "series_short_play_info"):
+        resp = _hg_profile_get("/reading/bookapi/plan/v",
+                               {"scene": 10, "from": frm, "book_id": sid, "filter_ids": sid},
+                               devices)
+        if str(resp.get("code")) != "0":
+            continue
+        _scan(resp)
+        for value in (resp.get("data") or []):
+            if isinstance(value, Mapping) and isinstance(value.get("video_data"), list) and any(
+                    isinstance(x, Mapping) and _int(x.get("season_index")) > 0
+                    for x in value["video_data"]):
+                cell = value
+                break
+        if rows:
+            break
+    if not rows:
+        return []
     cursors = set()
     for page in range(10):
-        for video in (cell.get("video_data") or []):
-            if not isinstance(video, Mapping):
-                continue
-            vid = str(video.get("series_id_str") or video.get("series_id") or "")
-            season = _int(video.get("season_index"))
-            title = str(video.get("title") or "").strip()
-            if not re.match(r"^[1-9][0-9]{9,29}$", vid) or not season or season > 200 or not title:
-                continue
-            rows[vid] = {"no": season, "sid": vid, "title": title,
-                         "cnt": _int(video.get("episode_cnt")),
-                         "subscribe": bool(video.get("subscribe_item"))}
-        if cell.get("has_more") is not True:
+        if not isinstance(cell, Mapping) or cell.get("has_more") is not True:
             break
         cursor = {"cell_id": str(cell.get("cell_id_str") or ""),
                   "offset": _int(cell.get("next_offset")),
@@ -3671,11 +3695,14 @@ def _hg_official_season_rows(sid, devices):
         nxt = _hg_profile_get("/reading/bookapi/bookmall/cell/change/v", cursor, devices)
         if str(nxt.get("code")) != "0" or not isinstance(nxt.get("data"), Mapping):
             break
+        _scan(nxt)
         cell = nxt["data"].get("cell_view")
-        if not isinstance(cell, Mapping):
-            break
-    return sorted(rows.values(), key=lambda r: r["no"])
-
+    out = sorted(rows.values(), key=lambda r: r["no"])
+    _HG_PLAN_CACHE[sid] = (time.time(), [dict(r) for r in out])
+    upcoming = [r for r in out if r.get("subscribe") or not r.get("cnt")]
+    for r in out:
+        _HG_UPCOMING[r["sid"]] = upcoming
+    return out
 
 def _hg_official_seasons_merged(sid, budget=9.0):
     """合并季数（官方版，取季方式移植自 hongguo.js）：plan/v 精确拿到这部剧的全部季
@@ -9030,7 +9057,7 @@ def _hg_refresh_one(sid):
             return False
         seasons = _hg_seasons(sid, sd)
         _all = _hg_disk_load()
-        _pl = {"v": 4, "ts": time.time(),
+        _pl = {"v": 5, "ts": time.time(),
                "trim": 1 if sid in _HG_TRIM_SIDS else 0,
                "cnt": int(sd.get("episode_cnt") or 0),
                "self": _hg_slim(sd),
@@ -9610,7 +9637,7 @@ def _hg_prefetch(sids, limit=3, seasons=True):
                 _all = _hg_disk_load()
                 # 这里必须和 detailContent 读缓存的版本号一致（都认 v4），
                 # 之前写 v3，于是首页/榜单的后台预取全部被判过期，白跑一遍。
-                _pl = {"v": 4, "ts": time.time(),
+                _pl = {"v": 5, "ts": time.time(),
                        "cnt": int(sd.get("episode_cnt") or 0), "self": _hg_slim(sd),
                        "seasons": [{"no": no, "sd": _hg_slim(d)} for no, d in _ses]}
                 _all[sid] = _pl
@@ -11502,9 +11529,11 @@ class Spider(_BaseSpider):
                         _HG_SEASON_CACHE.pop("season:" + str(sid), None)
                     except Exception:
                         pass
-            if isinstance(_c, dict) and _c.get("v") == 4 and time.time() - float(_c.get("ts") or 0) < _ttl:
+            if isinstance(_c, dict) and _c.get("v") == 5 and time.time() - float(_c.get("ts") or 0) < _ttl:
                 seasons = [(int(x.get("no") or 0), x.get("sd") or {})
                            for x in (_c.get("seasons") or []) if isinstance(x, dict)]
+                if _c.get("upcoming"):
+                    _HG_UPCOMING[sid] = _c.get("upcoming")
                 for _no, _d in seasons:
                     if str(_d.get("series_id") or u"") == sid:
                         s = _d
@@ -11528,7 +11557,7 @@ class Spider(_BaseSpider):
                 seasons = [(0, s)]
             try:
                 _all = _hg_disk_load()
-                _payload = {"v": 4, "ts": time.time(), "trim": 1 if str(sid) in _HG_TRIM_SIDS else 0,
+                _payload = {"v": 5, "upcoming": _HG_UPCOMING.get(sid) or [], "ts": time.time(), "trim": 1 if str(sid) in _HG_TRIM_SIDS else 0,
                             "cnt": int(s.get("episode_cnt") or len(_hg_slim(s).get("vid_list") or []) or 0),
                             "self": _hg_slim(s),
                             "seasons": [{"no": no, "sd": _hg_slim(d)} for no, d in seasons]}
@@ -11642,7 +11671,19 @@ class Spider(_BaseSpider):
             pass
         _hg_diag("detail", "ok", sid=sid, vids=len(vids), seasons=len(seasons),
                  lines=len(play_from))
-        return {"list": [{"vod_id": sid, "vod_name": str(s.get("series_name") or ""), "vod_pic": str(s.get("series_cover") or ""), "vod_year": "", "vod_area": "", "vod_director": "", "vod_actor": ",".join(actors), "vod_content": str(s.get("series_intro") or ""), "vod_remarks": str(s.get("episode_right_text") or ""), "vod_play_from": "$$$".join(play_from), "vod_play_url": "$$$".join(play_url)}]}
+        _up = _HG_UPCOMING.get(sid) or []
+        _up_txt = "；".join(
+            (u"第%s季" % _hg_cn(int(r.get("no") or 0))) + (u" " + str(r.get("note")) if r.get("note") else u" 未上线")
+            for r in _up if isinstance(r, dict) and r.get("no"))
+        _remarks = str(s.get("episode_right_text") or "")
+        if len(seasons) > 1:
+            _remarks = (u"全%d季" % len(seasons)) + (u" · " + _remarks if _remarks else "")
+        if _up_txt:
+            _remarks = (_remarks + u" · " if _remarks else "") + _up_txt
+        _content = str(s.get("series_intro") or "")
+        if _up_txt:
+            _content = u"【全季】已上线%d季；%s\n" % (len(seasons), _up_txt) + _content
+        return {"list": [{"vod_id": sid, "vod_name": str(s.get("series_name") or ""), "vod_pic": str(s.get("series_cover") or ""), "vod_year": "", "vod_area": "", "vod_director": "", "vod_actor": ",".join(actors), "vod_content": _content, "vod_remarks": _remarks, "vod_play_from": "$$$".join(play_from), "vod_play_url": "$$$".join(play_url)}]}
 
     def playerContent(self, flag, id, vipFlags=None):
         self._adopt_working_pair()
