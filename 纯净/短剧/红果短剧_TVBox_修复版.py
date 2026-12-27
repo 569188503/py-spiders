@@ -3624,19 +3624,29 @@ def _hg_profile_get(path, extra, devices, timeout=12):
 
 _HG_PLAN_CACHE = {}
 _HG_UPCOMING = {}
+_HG_PLAN_PLAYABLE = {}   # sid -> plan 里可播季数（cnt>0 且未预约），供详情「已上线N季」如实标注
 
 
-def _hg_official_season_rows(sid, devices):
+def _hg_official_season_rows(sid, devices, budget=4.0):
     """官方全季 plan（2026-12-27 整合红果关联全季 v3 的 plan 思路）：
     plan/v scene=10 递归扫 series_id+season_index 一次拿全季（含未上线季），
     cell/change/v 翻页补齐；from 先 single_col_same_ip_series（含当前季），
-    空了再 series_short_play_info。结果缓存 24h，未上线季记 _HG_UPCOMING 供详情提示。"""
+    失败再 series_short_play_info。
+
+    2026-12-27 深验修复：单季剧 plan 官方回 code=0 空季行，旧版还要换 from
+    再打一遍（实测 3.9s）且空结果不缓存，每进单季详情都付一遍。现在
+    code=0 且无季行 = 权威单季，立即停并写 6 小时负缓存；整个 plan 总预算
+    约 4 秒只试一轮，超时当无全季先出详情，不阻塞。成功结果 24h 缓存，
+    并给每一季 sid 都写，点进任一季不重拉。"""
     sid = str(sid)
     if not re.match(r"^[1-9][0-9]{9,29}$", sid):
         return []
     hit = _HG_PLAN_CACHE.get(sid)
-    if hit and time.time() - hit[0] < 24 * 3600 and hit[1]:
-        return [dict(r) for r in hit[1]]
+    if hit:
+        _ts, _rows, _ttl = hit[0], hit[1], (hit[2] if len(hit) > 2 else 24 * 3600)
+        if time.time() - _ts < _ttl:
+            return [dict(r) for r in _rows]   # 空列表 = 负缓存命中（权威单季）
+    deadline = time.time() + max(0.5, float(budget or 4.0))
     rows = {}
 
     def _scan(obj, depth=0):
@@ -3664,26 +3674,40 @@ def _hg_official_season_rows(sid, devices):
 
     cell = None
     for frm in ("single_col_same_ip_series", "series_short_play_info"):
-        resp = _hg_profile_get("/reading/bookapi/plan/v",
-                               {"scene": 10, "from": frm, "book_id": sid, "filter_ids": sid},
-                               devices)
-        if str(resp.get("code")) != "0":
+        remain = deadline - time.time()
+        if remain <= 0.3:
+            break
+        try:
+            resp = _hg_profile_get("/reading/bookapi/plan/v",
+                                   {"scene": 10, "from": frm, "book_id": sid, "filter_ids": sid},
+                                   devices, timeout=max(0.5, remain))
+        except Exception:
+            continue
+        if not isinstance(resp, Mapping) or str(resp.get("code")) != "0":
             continue
         _scan(resp)
+        if not rows:
+            # code=0 且无季行：官方权威答复「没有关联季」，不换 from、不重试，
+            # 写 6 小时负缓存，二次进详情零 plan 请求。
+            _HG_PLAN_CACHE[sid] = (time.time(), [], 6 * 3600)
+            _HG_PLAN_PLAYABLE[sid] = 0
+            return []
         for value in (resp.get("data") or []):
             if isinstance(value, Mapping) and isinstance(value.get("video_data"), list) and any(
                     isinstance(x, Mapping) and _int(x.get("season_index")) > 0
                     for x in value["video_data"]):
                 cell = value
                 break
-        if rows:
-            break
+        break
     if not rows:
         return []
     cursors = set()
     for page in range(10):
         if not isinstance(cell, Mapping) or cell.get("has_more") is not True:
             break
+        remain = deadline - time.time()
+        if remain <= 0.3:
+            break   # 预算用尽：已拿到的季照用，不丢、不阻塞详情
         cursor = {"cell_id": str(cell.get("cell_id_str") or ""),
                   "offset": _int(cell.get("next_offset")),
                   "session_id": str(cell.get("session_id") or ""),
@@ -3692,17 +3716,28 @@ def _hg_official_season_rows(sid, devices):
         if not cursor["cell_id"] or not cursor["offset"] or key in cursors or page == 9:
             break
         cursors.add(key)
-        nxt = _hg_profile_get("/reading/bookapi/bookmall/cell/change/v", cursor, devices)
-        if str(nxt.get("code")) != "0" or not isinstance(nxt.get("data"), Mapping):
+        try:
+            nxt = _hg_profile_get("/reading/bookapi/bookmall/cell/change/v", cursor,
+                                  devices, timeout=max(0.5, remain))
+        except Exception:
+            break
+        if not isinstance(nxt, Mapping) or str(nxt.get("code")) != "0" \
+                or not isinstance(nxt.get("data"), Mapping):
             break
         _scan(nxt)
         cell = nxt["data"].get("cell_view")
     out = sorted(rows.values(), key=lambda r: r["no"])
-    _HG_PLAN_CACHE[sid] = (time.time(), [dict(r) for r in out])
     upcoming = [r for r in out if r.get("subscribe") or not r.get("cnt")]
+    playable_n = len([r for r in out if not r.get("subscribe") and _int(r.get("cnt")) > 0])
     for r in out:
+        _HG_PLAN_CACHE[r["sid"]] = (time.time(), [dict(x) for x in out], 24 * 3600)
         _HG_UPCOMING[r["sid"]] = upcoming
+        _HG_PLAN_PLAYABLE[r["sid"]] = playable_n
+    _HG_PLAN_CACHE[sid] = (time.time(), [dict(x) for x in out], 24 * 3600)
+    _HG_UPCOMING[sid] = upcoming
+    _HG_PLAN_PLAYABLE[sid] = playable_n
     return out
+
 
 def _hg_official_seasons_merged(sid, budget=9.0):
     """合并季数（官方版，取季方式移植自 hongguo.js）：plan/v 精确拿到这部剧的全部季
@@ -3762,12 +3797,31 @@ def _hg_official_seasons_merged(sid, budget=9.0):
                     merged.append(r)
     if not merged:
         return []
-    # 至少要包含当前这一部，否则宁可回退旧逻辑
+    # 至少要包含当前这一部，否则宁可回退旧逻辑。季号必须定得出来：
+    # plan 行 > 详情 season_index > 标题季号；定不了或与已有季号撞车就放弃
+    # 官方合并（旧版硬编码 (1, d)：从第 5 季进、plan 只回 1/2 季时会出现
+    # 两条第一季，连播顺序 5->1->2）。
     if str(sid) not in {str(d.get("series_id") or "") for _, d in merged}:
         d = batch.get(str(sid)) or _hg_sd(sid)
         if not (isinstance(d, Mapping) and d.get("vid_list")):
             return []
-        merged.append((1, d))
+        _no = 0
+        for r in rows:
+            if str(r.get("sid")) == str(sid):
+                _no = _int(r.get("no"))
+                break
+        if not _no:
+            _no = _int(d.get("season_index"))
+        if not _no:
+            try:
+                _no = _hg_season_no(str(d.get("series_name") or ""))
+            except Exception:
+                _no = 0
+        if not _no or _no in {int(t[0] or 0) for t in merged}:
+            _hg_diag("season", "official-nono", sid=sid, no=_no,
+                     have=sorted(int(t[0] or 0) for t in merged))
+            return []
+        merged.append((_no, d))
     merged = sorted(merged, key=lambda t: (t[0] if t[0] else 1))
     _hg_diag("season", "official-ok", sid=sid, seasons=len(merged), ms=_hg_ms(started))
     return merged
@@ -9026,6 +9080,7 @@ _HG_TRIM_SIDS = set()
 # 列表页顺手记下的「官方当前集数」：分类/榜单/搜索的卡片都带 episode_cnt，
 # 拿它当版本戳，官方加了集数，下次进详情就能立刻发现缓存过期（零额外请求）。
 _HG_STAMP = {}
+_HG_META_CACHE = {}   # sid -> {series_name, series_cover, series_intro, episode_right_text}
 
 # ===================== 自动刷新（打开即刷新 + 后台轮询） =====================
 _HG_SWR_AFTER = max(60.0, float(os.environ.get("HG_SWR_MIN", "30") or 30) * 60)
@@ -9383,6 +9438,7 @@ def _hg_slim(sd):
         "tags": sd.get("tags") if isinstance(sd.get("tags"), list) else [],
         "celebrities": [{"nickname": n} for n in cele if n],
         "vid_list": [str(x) for x in (sd.get("vid_list") or [])],
+        "season_index": _int(sd.get("season_index")),
         "season_info": sd.get("season_info") if isinstance(sd.get("season_info"), dict) else {},
     }
 
@@ -9519,6 +9575,15 @@ def _hg_sd(sid):
             return hit[1]
         _HG_SEASON_CACHE.pop(key, None)
     sd = _hg_fetch_sd(sid)
+    if isinstance(sd, Mapping) and sd.get("series_name"):
+        # 元信息单独暂存：分集接口全挂时 _hg_sd 回 {}，详情卡靠它出剧名/封面/简介
+        _HG_META_CACHE[str(sid)] = {
+            "series_name": str(sd.get("series_name") or ""),
+            "series_cover": str(sd.get("series_cover") or ""),
+            "series_intro": str(sd.get("series_intro") or ""),
+            "episode_right_text": str(sd.get("episode_right_text") or ""),
+        }
+        _trim_store(_HG_META_CACHE, cap=256)
     if not sd or _hg_sd_partial(sd):
         if sd:
             _hg_diag("detail", "partial", sid=str(sid), cnt=sd.get("episode_cnt"),
@@ -11534,6 +11599,8 @@ class Spider(_BaseSpider):
                            for x in (_c.get("seasons") or []) if isinstance(x, dict)]
                 if _c.get("upcoming"):
                     _HG_UPCOMING[sid] = _c.get("upcoming")
+                if _c.get("playable"):
+                    _HG_PLAN_PLAYABLE[sid] = int(_c.get("playable") or 0)
                 for _no, _d in seasons:
                     if str(_d.get("series_id") or u"") == sid:
                         s = _d
@@ -11557,7 +11624,8 @@ class Spider(_BaseSpider):
                 seasons = [(0, s)]
             try:
                 _all = _hg_disk_load()
-                _payload = {"v": 5, "upcoming": _HG_UPCOMING.get(sid) or [], "ts": time.time(), "trim": 1 if str(sid) in _HG_TRIM_SIDS else 0,
+                _payload = {"v": 5, "upcoming": _HG_UPCOMING.get(sid) or [],
+                            "playable": _HG_PLAN_PLAYABLE.get(sid) or 0, "ts": time.time(), "trim": 1 if str(sid) in _HG_TRIM_SIDS else 0,
                             "cnt": int(s.get("episode_cnt") or len(_hg_slim(s).get("vid_list") or []) or 0),
                             "self": _hg_slim(s),
                             "seasons": [{"no": no, "sd": _hg_slim(d)} for no, d in seasons]}
@@ -11570,11 +11638,51 @@ class Spider(_BaseSpider):
                 _hg_disk_save(_all)
             except Exception:
                 pass
-        vids = s.get("vid_list") or []
+        vids = [str(v) for v in (s.get("vid_list") or []) if str(v).isdigit()]
         if not vids:
+            # 当前季详情空、但合并到的季里有集：拿那一季顶上出线路，
+            # 别落到单季分支拼 7 条空线路。
+            for _no, _d in seasons:
+                _dv = [str(v) for v in ((_d or {}).get("vid_list") or []) if str(v).isdigit()]
+                if _dv:
+                    s, vids = _d, _dv
+                    break
+        _any_vids = bool(vids) or any(
+            str(v).isdigit() for _no, _d in seasons
+            for v in ((_d or {}).get("vid_list") or []))
+        if not _any_vids:
+            # 分集全挂：出元信息+诊断卡（剧名/封面/简介/官方季数如实标注），
+            # 不再出空剧名 + 7 条空线路冒充能播。
             _hg_fail("detail/no-vids", HongguoPluginError(
                 "详情里没有 vid_list", code="HG_E_MODEL_EMPTY"),
                 sid=sid, keys=len(s.keys()) if isinstance(s, Mapping) else 0)
+            _meta = s if (isinstance(s, Mapping) and s.get("series_name")) \
+                else (_HG_META_CACHE.get(sid) or {})
+            _up0 = _HG_UPCOMING.get(sid) or []
+            _up0_txt = "；".join(
+                (u"第%s季" % _hg_cn(int(r.get("no") or 0)))
+                + (u" " + str(r.get("note")) if r.get("note") else u" 未上线")
+                for r in _up0 if isinstance(r, dict) and r.get("no"))
+            _playable0 = _HG_PLAN_PLAYABLE.get(sid) or 0
+            _parts = []
+            if _playable0:
+                _parts.append(u"【全季】官方关联已上线%d季%s" % (
+                    _playable0, (u"；" + _up0_txt) if _up0_txt else u""))
+            elif _up0_txt:
+                _parts.append(u"【全季】" + _up0_txt)
+            _parts.append(u"⚠ 分集接口暂时没拿到，稍后重新进入详情重试。")
+            if _meta.get("series_intro"):
+                _parts.append(str(_meta.get("series_intro")))
+            return {"list": [{
+                "vod_id": sid,
+                "vod_name": str(_meta.get("series_name") or u"红果短剧（详情暂不可用）"),
+                "vod_pic": str(_meta.get("series_cover") or ""),
+                "vod_year": "", "vod_area": "", "vod_director": "", "vod_actor": "",
+                "vod_content": "\n".join(_parts),
+                "vod_remarks": str(_meta.get("episode_right_text") or u"分集暂不可用"),
+                "vod_play_from": u"说明",
+                "vod_play_url": u"分集暂不可用，稍后重试$hg-diag",
+            }]}
         actors = [str(x.get("nickname")) for x in (s.get("celebrities") or []) if isinstance(x, dict) and x.get("nickname")]
         # 弹幕映射：把每一季的每一集都登记到本剧
         try:
@@ -11675,15 +11783,31 @@ class Spider(_BaseSpider):
         _up_txt = "；".join(
             (u"第%s季" % _hg_cn(int(r.get("no") or 0))) + (u" " + str(r.get("note")) if r.get("note") else u" 未上线")
             for r in _up if isinstance(r, dict) and r.get("no"))
+        _playable = _HG_PLAN_PLAYABLE.get(sid) or 0
+        _merged_full = (not _playable) or len(seasons) >= _playable
         _remarks = str(s.get("episode_right_text") or "")
         if len(seasons) > 1:
-            _remarks = (u"全%d季" % len(seasons)) + (u" · " + _remarks if _remarks else "")
+            # 合并齐了才写「全N季」；plan 可播季数比合并到的多时如实写已合并
+            _tag = (u"全%d季" % len(seasons)) if _merged_full else (u"已合并%d季" % len(seasons))
+            _remarks = _tag + (u" · " + _remarks if _remarks else "")
         if _up_txt:
             _remarks = (_remarks + u" · " if _remarks else "") + _up_txt
         _content = str(s.get("series_intro") or "")
-        if _up_txt:
-            _content = u"【全季】已上线%d季；%s\n" % (len(seasons), _up_txt) + _content
-        return {"list": [{"vod_id": sid, "vod_name": str(s.get("series_name") or ""), "vod_pic": str(s.get("series_cover") or ""), "vod_year": "", "vod_area": "", "vod_director": "", "vod_actor": ",".join(actors), "vod_content": _content, "vod_remarks": _remarks, "vod_play_from": "$$$".join(play_from), "vod_play_url": "$$$".join(play_url)}]}
+        if _up_txt and _merged_full:
+            # 「已上线N季」N 用 plan 可播季数（合并齐时与 seasons 一致）；
+            # 合并不足不写这个数，免得 8 季的剧写成已上线 1 季。
+            _content = u"【全季】已上线%d季；%s\n" % ((_playable or len(seasons)), _up_txt) + _content
+        elif _up_txt:
+            _content = u"【全季】%s\n" % _up_txt + _content
+        _name = str(s.get("series_name") or "")
+        if not _name:
+            for _no, _d in seasons:
+                if isinstance(_d, Mapping) and _d.get("series_name"):
+                    _name = str(_d.get("series_name"))
+                    break
+        if not _name:
+            _name = str((_HG_META_CACHE.get(sid) or {}).get("series_name") or u"红果短剧")
+        return {"list": [{"vod_id": sid, "vod_name": _name, "vod_pic": str(s.get("series_cover") or ""), "vod_year": "", "vod_area": "", "vod_director": "", "vod_actor": ",".join(actors), "vod_content": _content, "vod_remarks": _remarks, "vod_play_from": "$$$".join(play_from), "vod_play_url": "$$$".join(play_url)}]}
 
     def playerContent(self, flag, id, vipFlags=None):
         self._adopt_working_pair()
