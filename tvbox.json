@@ -37,10 +37,10 @@
       "filterable": 1
     },
     {
-      "key": "s06",
-      "name": "[短剧] 黄果短剧",
+      "key": "huangguo20261229",
+      "name": "[短剧] 黄果",
       "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/黄果短剧.py?v=20261226a",
+      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/黄果短剧.py?v=20261229",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 1
@@ -221,15 +221,6 @@
       "name": "[短剧] 真果鉴",
       "type": 3,
       "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/真果鉴.py?v=20261225b",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1
-    },
-    {
-      "key": "huangguoai20261224b",
-      "name": "[短剧] 黄果AI",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/569188503/py-spiders/main/全量/黄果AI.py?v=20261224b",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 1
