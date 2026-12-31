@@ -21,6 +21,7 @@ except Exception:
     class BaseSpider(object):
         pass
 
+_MEDIA_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 _UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 _MOBILE_SUFFIXES = [
     "hdys05.com", "hdys04.com", "hdys03.com",
@@ -284,6 +285,28 @@ class Spider(BaseSpider):
         except Exception:
             pass
 
+    def _pic_url(self, pic):
+        pic = str(pic or "").strip()
+        if not pic.startswith("http"):
+            return pic
+        base = ""
+        try:
+            if hasattr(self, "getProxyUrl"):
+                base = (self.getProxyUrl() or "").strip()
+        except Exception:
+            base = ""
+        if not base:
+            return pic
+        sep = "&" if "?" in base else "?"
+        encoded = base64.urlsafe_b64encode(pic.encode("utf-8")).decode("ascii").rstrip("=")
+        return base + sep + "type=img&url=" + encoded + "&f=cover.jpg"
+
+    def _wrap_pics(self, cards):
+        for card in cards or []:
+            if isinstance(card, dict) and card.get("vod_pic"):
+                card["vod_pic"] = self._pic_url(card["vod_pic"])
+        return cards
+
     def _ensure_host(self):
         if self._ext_host:
             return self._ext_host
@@ -363,7 +386,7 @@ class Spider(BaseSpider):
         result = {"class": [{"type_id": "show%d" % n, "type_name": name} for n, name in _CLASSES]}
         try:
             host, text = self._fetch("/")
-            cards = _cards(text)
+            cards = self._wrap_pics(_cards(text))
             if cards:
                 result["list"] = cards
         except Exception:
@@ -373,7 +396,7 @@ class Spider(BaseSpider):
     def homeVideoContent(self):
         try:
             host, text = self._fetch("/")
-            cards = _cards(text)
+            cards = self._wrap_pics(_cards(text))
             return {"list": cards or [self._diag("首页打开了但没解析到卡片。")]}
         except Exception as e:
             return {"list": [self._diag(str(e))]}
@@ -401,7 +424,7 @@ class Spider(BaseSpider):
         except Exception as e:
             lst = [self._diag(str(e))] if page == 1 else []
             return {"list": lst, "page": page, "pagecount": page, "limit": 40, "total": len(lst)}
-        cards = _cards(text)
+        cards = self._wrap_pics(_cards(text))
         pagecount = _last_page(text, "show") or page
         if not cards and page == 1:
             cards = [self._diag("列表页打开了但没解析到卡片。")]
@@ -427,7 +450,7 @@ class Spider(BaseSpider):
         except Exception as e:
             lst = [self._diag(str(e))] if page == 1 else []
             return {"list": lst, "page": page, "pagecount": page, "limit": 40, "total": len(lst)}
-        cards = _cards(text)
+        cards = self._wrap_pics(_cards(text))
         pagecount = _last_page(text, "search") or page
         if not cards and page == 1:
             cards = [self._diag("没搜到「%s」。" % q)]
@@ -513,7 +536,7 @@ class Spider(BaseSpider):
         vod = {
             "vod_id": "vod/" + vid,
             "vod_name": title,
-            "vod_pic": poster,
+            "vod_pic": self._pic_url(poster),
             "vod_year": date[:4],
             "vod_remarks": dur,
             "vod_actor": actor,
@@ -588,26 +611,28 @@ class Spider(BaseSpider):
         if "$" in ep and not ep.startswith("http"):
             ep = ep.rsplit("$", 1)[-1]
         if ep.startswith("http") and (".m3u8" in ep or ".mp4" in ep):
-            return {"parse": 0, "url": ep,
-                    "header": {"User-Agent": _UA, "Referer": (self.host or _KNOWN_HOSTS[0]) + "/"}}
+            return {"parse": 0, "jx": 0, "playUrl": "", "url": ep,
+                    "header": {"User-Agent": _MEDIA_UA, "Referer": (self.host or _KNOWN_HOSTS[0]) + "/",
+                               "Accept-Encoding": "identity"}}
         play_path = ep if ep.startswith("/") else "/" + ep
         try:
             media, host = self._play_url(play_path)
         except Exception:
             media, host = "", self.host or _KNOWN_HOSTS[0]
         if not media:
-            return {"parse": 1, "url": (self.host or _KNOWN_HOSTS[0]) + play_path,
-                    "header": {"User-Agent": _UA, "Referer": (self.host or _KNOWN_HOSTS[0]) + "/"}}
+            return {"parse": 1, "jx": 0, "playUrl": "", "url": (self.host or _KNOWN_HOSTS[0]) + play_path,
+                    "header": {"User-Agent": _MEDIA_UA, "Referer": (self.host or _KNOWN_HOSTS[0]) + "/"}}
         threading.Thread(target=self._range_ok, args=(media, host), daemon=True).start()
-        return {"parse": 0, "url": media,
-                "header": {"User-Agent": _UA, "Referer": host + play_path, "Origin": host}}
+        return {"parse": 0, "jx": 0, "playUrl": "", "url": media,
+                "header": {"User-Agent": _MEDIA_UA, "Referer": host + "/",
+                           "Accept-Encoding": "identity"}}
 
     def localProxy(self, param):
         params = dict(param) if isinstance(param, dict) else {}
         target = str(params.get("url") or "")
         if target and not target.startswith("http"):
             try:
-                decoded = base64.b64decode(target + "=" * (-len(target) % 4)).decode("utf-8", "ignore")
+                decoded = base64.urlsafe_b64decode(target + "=" * (-len(target) % 4)).decode("utf-8", "ignore")
                 if decoded.startswith("http"):
                     target = decoded
             except Exception:
