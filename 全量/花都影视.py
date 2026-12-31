@@ -285,21 +285,27 @@ class Spider(BaseSpider):
         except Exception:
             pass
 
-    def _pic_url(self, pic):
-        pic = str(pic or "").strip()
-        if not pic.startswith("http"):
-            return pic
+    def _proxy_base(self):
         base = ""
         try:
             if hasattr(self, "getProxyUrl"):
                 base = (self.getProxyUrl() or "").strip()
         except Exception:
             base = ""
-        if not base:
-            return pic
+        if not base.startswith("http"):
+            base = "http://127.0.0.1:9978/proxy?do=py"
+        return base
+
+    def _proxy_url(self, params):
+        base = self._proxy_base()
         sep = "&" if "?" in base else "?"
-        encoded = base64.urlsafe_b64encode(pic.encode("utf-8")).decode("ascii").rstrip("=")
-        return base + sep + "type=img&url=" + encoded + "&f=cover.jpg"
+        return base + sep + urllib.parse.urlencode(params)
+
+    def _pic_url(self, pic):
+        pic = str(pic or "").strip()
+        if not pic.startswith("http"):
+            return pic
+        return self._proxy_url({"action": "pic", "url": pic, "f": "cover.jpg"})
 
     def _wrap_pics(self, cards):
         for card in cards or []:
@@ -610,10 +616,16 @@ class Spider(BaseSpider):
         ep = str(id or "").split("$$$")[0].split("#")[0]
         if "$" in ep and not ep.startswith("http"):
             ep = ep.rsplit("$", 1)[-1]
-        if ep.startswith("http") and (".m3u8" in ep or ".mp4" in ep):
-            return {"parse": 0, "jx": 0, "playUrl": "", "url": ep,
-                    "header": {"User-Agent": _MEDIA_UA, "Referer": (self.host or _KNOWN_HOSTS[0]) + "/",
-                               "Accept-Encoding": "identity"}}
+        if ep.startswith("http") and ".m3u8" in ep:
+            return {"parse": 0, "jx": 0, "playUrl": "",
+                    "url": self._proxy_url({"type": "m3u8", "url": ep,
+                                            "referer": (self.host or _KNOWN_HOSTS[0]) + "/"}),
+                    "header": {}}
+        if ep.startswith("http") and ".mp4" in ep:
+            return {"parse": 0, "jx": 0, "playUrl": "",
+                    "url": self._proxy_url({"type": "ts", "url": ep,
+                                            "referer": (self.host or _KNOWN_HOSTS[0]) + "/"}),
+                    "header": {}}
         play_path = ep if ep.startswith("/") else "/" + ep
         try:
             media, host = self._play_url(play_path)
@@ -623,13 +635,59 @@ class Spider(BaseSpider):
             return {"parse": 1, "jx": 0, "playUrl": "", "url": (self.host or _KNOWN_HOSTS[0]) + play_path,
                     "header": {"User-Agent": _MEDIA_UA, "Referer": (self.host or _KNOWN_HOSTS[0]) + "/"}}
         threading.Thread(target=self._range_ok, args=(media, host), daemon=True).start()
-        return {"parse": 0, "jx": 0, "playUrl": "", "url": media,
-                "header": {"User-Agent": _MEDIA_UA, "Referer": host + "/",
-                           "Accept-Encoding": "identity"}}
+        if ".m3u8" in media:
+            return {"parse": 0, "jx": 0, "playUrl": "",
+                    "url": self._proxy_url({"type": "m3u8", "url": media,
+                                            "referer": host + "/"}),
+                    "header": {}}
+        return {"parse": 0, "jx": 0, "playUrl": "",
+                "url": self._proxy_url({"type": "ts", "url": media,
+                                        "referer": host + "/"}),
+                "header": {}}
+
+    def _media_get(self, url, referer=""):
+        headers = {"User-Agent": _MEDIA_UA, "Accept": "*/*",
+                   "Accept-Encoding": "gzip, deflate"}
+        if referer:
+            headers["Referer"] = referer
+        if _SESSION is not None:
+            r = _SESSION.get(url, headers=headers, timeout=(3, 15), verify=False)
+            return r.status_code, r.content or b"", r.headers.get("Content-Type", "")
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = resp.read()
+            if data[:2] == b"\x1f\x8b":
+                try:
+                    data = gzip.decompress(data)
+                except Exception:
+                    pass
+            return resp.status, data, resp.headers.get("Content-Type", "")
+
+    def _rewrite_m3u8(self, text, base_url, referer):
+        out = []
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                out.append(line)
+                continue
+            if stripped.startswith("#"):
+                def _sub(m):
+                    uri = urllib.parse.urljoin(base_url, m.group(1))
+                    kind = "m3u8" if ".m3u8" in uri else "ts"
+                    return 'URI="' + self._proxy_url({"type": kind, "url": uri,
+                                                      "referer": referer}) + '"'
+                out.append(re.sub(r'URI="([^"]+)"', _sub, line))
+                continue
+            uri = urllib.parse.urljoin(base_url, stripped)
+            kind = "m3u8" if ".m3u8" in uri else "ts"
+            out.append(self._proxy_url({"type": kind, "url": uri, "referer": referer}))
+        return "\n".join(out) + "\n"
 
     def localProxy(self, param):
         params = dict(param) if isinstance(param, dict) else {}
-        target = str(params.get("url") or "")
+        kind = str(params.get("type") or params.get("action") or "")
+        target = urllib.parse.unquote(str(params.get("url") or ""))
+        referer = urllib.parse.unquote(str(params.get("referer") or "")) or (self.host or _KNOWN_HOSTS[0]) + "/"
         if target and not target.startswith("http"):
             try:
                 decoded = base64.urlsafe_b64decode(target + "=" * (-len(target) % 4)).decode("utf-8", "ignore")
@@ -639,8 +697,29 @@ class Spider(BaseSpider):
                 pass
         if not target.startswith("http"):
             return [404, "text/plain", b"", ""]
+        if kind == "m3u8" or (kind not in ("pic", "img", "ts") and ".m3u8" in target):
+            try:
+                code, data, _ct = self._media_get(target, referer)
+            except Exception:
+                return [502, "text/plain", b"", ""]
+            if code != 200 or b"#EXTM3U" not in data[:64]:
+                return [502, "text/plain", b"", ""]
+            text = data.decode("utf-8", "replace")
+            return [200, "application/vnd.apple.mpegurl",
+                    self._rewrite_m3u8(text, target, referer), ""]
+        if kind == "ts":
+            try:
+                code, data, ct = self._media_get(target, referer)
+            except Exception:
+                return [502, "text/plain", b"", ""]
+            if code not in (200, 206) or not data:
+                return [502, "text/plain", b"", ""]
+            mime = ct.split(";")[0].strip() if ct else ""
+            if not mime or "text" in mime:
+                mime = "video/mp2t"
+            return [200, mime, data, ""]
         try:
-            code, data = _raw_get(target, (self.host or _KNOWN_HOSTS[0]) + "/")
+            code, data, _ct = self._media_get(target, referer)
         except Exception:
             return [500, "text/plain", b"", ""]
         if code != 200:
