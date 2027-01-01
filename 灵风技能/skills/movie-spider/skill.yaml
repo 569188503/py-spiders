@@ -1,0 +1,5 @@
+name: "movie_spider"
+title: "影视爬虫"
+description: "编写影视爬虫 Python Spider（TVBox / 影视仓 / OK影视 / 猫影视 / FongMi 通用），从站点 URL 产出单个零注释、多壳兼容的交付 py 文件。"
+category: "Work and knowledge"
+include_in_prompt: true

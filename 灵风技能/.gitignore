@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.test_results/
+scripts/.test_results/
+vendor/
+*.apk

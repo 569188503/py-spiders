@@ -1,0 +1,5 @@
+name: "haikuo_miniapp"
+title: "海阔视界小程序"
+description: "编写海阔视界小程序 JSON 规则，从站点 URL 产出零注释、只含运行代码的 .json；type=video / author=TG-灵风 / group=影视 写死，封面 desc 带 TG-灵风角标，测试外置、播放线路完整捕获。"
+category: "Work and knowledge"
+include_in_prompt: true

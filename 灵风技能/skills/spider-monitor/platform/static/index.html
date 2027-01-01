@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>影视蜘蛛PY监控平台</title><link rel="stylesheet" href="/static/app.css"></head>
+<body>
+<header><h1>影视蜘蛛PY监控平台</h1><p id="sub">智能健康评分 · 故障状态机 · 串行检测 · 自动修复 · 修不了入队</p>
+<nav class="mods">
+<a href="#overview">监控总览</a><a href="#analytics">数据分析</a><a href="#anomaly">异常中心</a>
+<a href="#repair">智能修复</a><a href="#files">文件管理</a><a href="#settings">系统设置</a>
+</nav></header>
+
+<section id="overview" class="module"><h2>监控总览</h2>
+<div id="alerts"></div>
+<div class="runtime" id="runtime">实时状态加载中…</div>
+<section class="hero">
+  <div class="hero-score"><b id="avgHealth">—</b><span>平均健康分</span>
+  <div class="health-note">健康分 0–100：近20次成功率50分 + 最新状态30分 + 耗时稳定性20分；≥75 绿金、50–74 黄、&lt;50 红</div></div>
+  <div class="hero-side">
+    <div id="heroStates" class="hero-states">加载中…</div>
+    <div class="trend-wrap"><div class="trend-title">近 7 天趋势（每天最后一次检测结果，历史统计）</div>
+    <div id="trend" class="trend"></div></div>
+  </div>
+</section>
+<section id="cards" class="cards"></section>
+<div id="catCounts" class="catcounts"></div>
+<p class="note">口径说明：上方卡片与健康分为实时状态（最新一次检测）；趋势图为历史统计（每天最后一次检测）。「正常 X / 总数 Y」中正常含无自测语法通过。</p>
+</section>
+
+<section id="analytics" class="module"><h2>数据分析</h2>
+<div id="analyticsBody">加载中…</div>
+</section>
+
+<section id="anomaly" class="module"><h2>异常中心 · 修复队列</h2>
+<div class="bar">
+  <input id="queueQ" type="search" placeholder="按名称/日志搜索队列…">
+  <select id="queueStatus"><option value="">全部状态</option>
+    <option value="pending_agent">待修复</option><option value="observe">观察</option>
+    <option value="resolved_auto">已自动销项</option><option value="done">已销项</option></select>
+  <select id="queueCat"><option value="">全部异常类型</option></select>
+  <select id="queueSort"><option value="last_seen">按最近异常</option>
+    <option value="first_seen">按首次异常</option><option value="name">按名称</option></select>
+</div>
+<div id="queue">加载中…</div>
+</section>
+
+<section id="repair" class="module"><h2>智能修复</h2>
+<p class="note">平台确定性自愈：重试、清缓存、编码修复、known-good 恢复（改前备份、变差回滚）；播放链真故障入队，由每日 09:40 巡查按 movie_spider 标准修复，PASS 后原文件名原路径覆盖回传网盘并上传空间。红果同证据待真机确认不重复修。</p>
+<div class="bar">
+  <button id="btnAll" class="primary">全部检测（串行）</button>
+  <button id="btnAb">只检测异常</button>
+  <button id="btnQuick">快速语法扫描</button>
+</div>
+<div id="progress" class="progress hidden"></div>
+</section>
+
+<section id="files" class="module"><h2>文件管理</h2>
+<div class="bar">
+  <select id="srcSel"><option value="">全部来源</option></select>
+  <select id="contentSel"><option value="">全部内容</option></select>
+  <input id="q" type="search" placeholder="搜索文件名…">
+  <label><input type="checkbox" id="onlyAb"> 只看异常</label>
+</div>
+<main id="list"></main>
+</section>
+
+<section id="settings" class="module"><h2>系统设置</h2>
+<div id="settingsBody">加载中…</div>
+</section>
+
+<div id="modal" class="modal hidden"><div class="box">
+  <button id="close">关闭</button><h2 id="mtitle"></h2><pre id="mbody"></pre>
+</div></div>
+<script src="/static/app.js"></script>
+</body></html>
